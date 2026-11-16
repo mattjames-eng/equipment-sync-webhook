@@ -746,7 +746,7 @@ export default async function handler(req, res) {
       console.log('[bulk-import] ⏰ Cron triggered — running full import (dryRun=false)');
       try {
         const result = await runImport({
-          prefix:          '26-',
+          prefix:          '26-,27-',
           maxResults:      200,
           includeClosed:   false,
           dryRun:          false,
@@ -762,7 +762,7 @@ export default async function handler(req, res) {
       }
     }
 
-    const prefix        = req.query.prefix       ?? '26-';
+    const prefix        = req.query.prefix       ?? '27-';
     const maxResults    = parseInt(req.query.maxResults ?? '200', 10);
     const includeClosed = req.query.includeClosed === 'true';
     try {
@@ -806,7 +806,7 @@ export default async function handler(req, res) {
 
   try {
     const summary = await runImport({
-      prefix:          body.prefix          ?? '26-',
+      prefix:          body.prefix          ?? '26-,27-',
       maxResults:      body.maxResults       ?? 200,
       includeClosed:   body.includeClosed    ?? false,
       dryRun:          body.dryRun           ?? false,
@@ -827,8 +827,20 @@ async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveCon
 
   // ── PHASE 1: Discover quotes from Flex ──────────────────────────────────
   console.log('[bulk-import] Phase 1: Searching Flex...');
-  const allResults = await searchFlex(prefix, maxResults, includeClosed);
-  const hitLimit   = allResults.length >= maxResults;
+  // prefix can be comma-separated, e.g. '26-,27-'. Results are merged and de-duped by Flex ID.
+  const prefixes = String(prefix).split(',').map(p => p.trim()).filter(Boolean);
+  const searches = await Promise.all(prefixes.map(p => searchFlex(p, maxResults, includeClosed)));
+  const seen = new Set();
+  const allResults = [];
+  for (const found of searches) {
+    for (const r of found) {
+      const key = r.id || r.elementId || r.uuid || JSON.stringify(r);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      allResults.push(r);
+    }
+  }
+  const hitLimit = searches.some(found => found.length >= maxResults);
 
   const allFinancial = allResults.filter(r => classifyDomain(r) === 'quote');
   const INVOICE_KEYWORDS = /\binvoice\b|\binvoices\b|\bcredit\s*note\b|\bcredit\s*memo\b/i;
