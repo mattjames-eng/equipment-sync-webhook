@@ -38,12 +38,16 @@ const CONTACTS_BOARD_ID        = '18415573401';
 const EVENT_FOLDER_REGISTRY_ID = '18423176877'; // 📁 Event Folder Registry board
 
 // Registry column IDs (📁 Event Folder Registry board — 18423176877)
-const REG_COL_UUID   = 'text_mm5f4g7g';  // Flex Event Folder UUID
-const REG_COL_DRIVE  = 'link_mm5fz1b3';  // Google Drive Folder link
-const REG_COL_STATUS = 'color_mm5fp4w3'; // Folder Status
-const REG_COL_VENUE  = 'board_relation_mm5gaek9'; // Venue board relation → Contacts & Companies
-const REG_COL_CLIENT = 'board_relation_mm5g4wtd'; // Client board relation → Contacts & Companies
-const REG_GROUP_ACTIVE = 'group_mm5fc60c'; // Active Events group
+const REG_COL_UUID     = 'text_mm5f4g7g';      // Flex Event Folder UUID
+const REG_COL_DRIVE    = 'link_mm5fz1b3';      // Google Drive Folder link
+const REG_COL_STATUS   = 'color_mm5fp4w3';     // Folder Status
+const REG_COL_VENUE    = 'board_relation_mm5gaek9'; // Venue board relation → Contacts & Companies
+const REG_COL_CLIENT   = 'board_relation_mm5g4wtd'; // Client board relation → Contacts & Companies
+const REG_COL_TIMELINE = process.env.EVENT_TIMELINE_COLUMN_ID || 'timerange_mm9qzdjh'; // Event Timeline
+const REG_GROUP_ACTIVE = 'group_mm5fc60c';     // Active Events group
+
+const EVENT_TIMELINE_BACKFILL_SECRET = process.env.EVENT_TIMELINE_BACKFILL_SECRET || null;
+const BACKFILL_PLAN_TTL_MS           = 30 * 60 * 1000; // 30 minutes
 
 const GOOGLE_APPS_SCRIPT_URL     = process.env.GOOGLE_APPS_SCRIPT_URL   || null;
 const GOOGLE_SERVICE_ACCOUNT_KEY = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_2 || process.env.GOOGLE_SERVICE_ACCOUNT_KEY || null; // JSON string of service account credentials
@@ -108,6 +112,112 @@ function extractFlexNumericValue(obj) {
         return typeof obj.data === 'number' ? obj.data : parseFloat(obj.data) || 0;
     }
     return 0;
+}
+
+// ================================================================
+// HELPER: Sleep + retry Flex HTTP 520 / transient errors with backoff
+// ================================================================
+function sleepMs(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function fetchFlexWithRetry(url, { maxRetries = 4, baseDelayMs = 600 } = {}) {
+    const retryableStatuses = new Set([429, 500, 502, 503, 504, 520, 522, 524]);
+    let lastErr = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            const res = await fetch(url, {
+                headers: {
+                    'X-Auth-Token': FLEX_API_KEY,
+                    'Accept': 'application/json',
+                },
+            });
+
+            if (res.ok) return res;
+
+            const bodyPreview = (await res.text().catch(() => '')).slice(0, 240);
+            const err = new Error(`Flex HTTP ${res.status}${bodyPreview ? `: ${bodyPreview}` : ''}`);
+            err.status = res.status;
+
+            if (!retryableStatuses.has(res.status) || attempt === maxRetries) {
+                throw err;
+            }
+            lastErr = err;
+        } catch (e) {
+            const isRetryable = retryableStatuses.has(e?.status) || e?.name === 'TypeError' || /fetch failed|network|timeout|520/i.test(e?.message || '');
+            if (!isRetryable || attempt === maxRetries) throw e;
+            lastErr = e;
+        }
+
+        const jitter = Math.floor(Math.random() * 250);
+        const delay = baseDelayMs * Math.pow(2, attempt) + jitter;
+        console.warn(`[backfill-timelines] ⚠️ Transient Flex error (${lastErr?.message}) — retry ${attempt + 1}/${maxRetries} in ${delay}ms`);
+        await sleepMs(delay);
+    }
+
+    throw lastErr || new Error('Flex request failed after retries');
+}
+
+// ================================================================
+// HELPER: Normalize Flex date field to YYYY-MM-DD
+// ================================================================
+function extractIsoDate(fieldVal) {
+    if (!fieldVal) return null;
+    const raw = deepExtractName(fieldVal) || (typeof fieldVal === 'object' ? (fieldVal.data || fieldVal.date || fieldVal.value || null) : null);
+    if (!raw) return null;
+    const str = String(raw).trim();
+    const match = str.match(/(\d{4}-\d{2}-\d{2})/);
+    if (!match) return null;
+    const parsed = new Date(`${match[1]}T00:00:00.000Z`);
+    return Number.isNaN(parsed.getTime()) ? null : match[1];
+}
+
+// ================================================================
+// HELPER: Sign & verify 30-minute dry-run plan token
+// ================================================================
+async function signBackfillPlan(payloadObj) {
+    const { createHmac } = await import('node:crypto');
+    const encodedPayload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+    const sig = createHmac('sha256', EVENT_TIMELINE_BACKFILL_SECRET).update(encodedPayload).digest('base64url');
+    return `${encodedPayload}.${sig}`;
+}
+
+async function verifyBackfillPlan(planToken) {
+    if (!planToken || typeof planToken !== 'string' || !planToken.includes('.')) {
+        return { valid: false, reason: 'Missing or malformed signed plan token' };
+    }
+    const [encodedPayload, sig] = planToken.split('.');
+    const { createHmac, timingSafeEqual } = await import('node:crypto');
+    const expectedSig = createHmac('sha256', EVENT_TIMELINE_BACKFILL_SECRET).update(encodedPayload).digest('base64url');
+
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+        return { valid: false, reason: 'Invalid plan signature' };
+    }
+
+    let parsed = null;
+    try {
+        parsed = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+    } catch {
+        return { valid: false, reason: 'Corrupt plan payload' };
+    }
+
+    if (!parsed?.exp || Date.now() > parsed.exp) {
+        return { valid: false, reason: 'Signed plan expired (> 30 minutes)' };
+    }
+
+    return { valid: true, plan: parsed };
+}
+
+function getProvidedSecret(req) {
+    const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
+    if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+        return authHeader.slice(7).trim();
+    }
+    const customHeader = req.headers?.['x-backfill-secret'] || req.headers?.['X-Backfill-Secret'];
+    return typeof customHeader === 'string' ? customHeader.trim() : '';
 }
 
 // ================================================================
@@ -926,12 +1036,291 @@ async function handleBackfillFolder(req, res) {
 }
 
 // ================================================================
+// ACTION HANDLER: ?action=backfill-event-timelines
+// Backfills Event Timeline (timerange_mm9qzdjh) on Event Folder Registry
+// (18423176877) from Flex Event Folder plannedStartDate -> plannedEndDate.
+// NEVER touches PROJECTS_BOARD_ID (18415679761).
+// ================================================================
+async function handleBackfillEventTimelines(req, res) {
+    if (!EVENT_TIMELINE_BACKFILL_SECRET) {
+        return res.status(500).json({ ok: false, error: 'EVENT_TIMELINE_BACKFILL_SECRET is not configured' });
+    }
+
+    const providedSecret = getProvidedSecret(req);
+    if (!providedSecret || providedSecret !== EVENT_TIMELINE_BACKFILL_SECRET) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized: invalid or missing backfill secret' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const dryRun = body.dryRun !== false; // Default to dry-run for safety
+    const limitRaw = body.limit ?? req.query?.limit ?? 10;
+    const afterIdRaw = body.afterId ?? req.query?.afterId ?? null;
+    const planToken = body.planToken || null;
+
+    const limit = Math.min(Math.max(parseInt(limitRaw, 10) || 10, 1), 54);
+    const afterId = afterIdRaw ? String(afterIdRaw).trim() : null;
+
+    let verifiedPlan = null;
+    if (!dryRun) {
+        const check = await verifyBackfillPlan(planToken);
+        if (!check.valid) {
+            return res.status(400).json({
+                ok: false,
+                error: `Dry-run plan required before writing: ${check.reason}`,
+            });
+        }
+        verifiedPlan = check.plan;
+    }
+
+    // 1. Fetch items from Event Folder Registry board (18423176877) only
+    const allItems = [];
+    let cursor = null;
+    do {
+        const cursorArg = cursor ? `, cursor: "${cursor}"` : '';
+        const query = `query {
+            boards(ids: [${EVENT_FOLDER_REGISTRY_ID}]) {
+                items_page(limit: 100${cursorArg}) {
+                    cursor
+                    items {
+                        id
+                        name
+                        column_values(ids: ["${REG_COL_UUID}", "${REG_COL_TIMELINE}"]) {
+                            id
+                            text
+                            value
+                        }
+                    }
+                }
+            }
+        }`;
+
+        const mRes = await fetch(MONDAY_API_URL, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': MONDAY_API_KEY,
+            },
+            body: JSON.stringify({ query }),
+        });
+        const mData = await mRes.json();
+        if (mData.errors) {
+            throw new Error(`monday registry query failed: ${JSON.stringify(mData.errors)}`);
+        }
+
+        const page = mData?.data?.boards?.[0]?.items_page;
+        cursor = page?.cursor || null;
+        for (const item of (page?.items || [])) {
+            allItems.push(item);
+        }
+    } while (cursor);
+
+    // Sort numerically by item ID for deterministic afterId cursor stepping
+    allItems.sort((a, b) => Number(a.id) - Number(b.id));
+
+    let candidateItems = allItems;
+    if (afterId) {
+        const afterNum = Number(afterId);
+        candidateItems = allItems.filter(item =>
+            Number.isFinite(afterNum) && Number.isFinite(Number(item.id))
+                ? Number(item.id) > afterNum
+                : String(item.id) > afterId
+        );
+    }
+
+    const batch = candidateItems.slice(0, limit);
+    const nextAfterId = candidateItems.length > limit && batch.length > 0
+        ? String(batch[batch.length - 1].id)
+        : null;
+
+    const itemsReport = [];
+    const plannedWrites = [];
+
+    for (const item of batch) {
+        const uuidCol = item.column_values?.find(c => c.id === REG_COL_UUID);
+        const timelineCol = item.column_values?.find(c => c.id === REG_COL_TIMELINE);
+
+        const flexUuid = uuidCol?.text?.trim() || null;
+        let existingRange = null;
+        if (timelineCol?.value) {
+            try {
+                const parsedVal = JSON.parse(timelineCol.value);
+                if (parsedVal?.from || parsedVal?.to) existingRange = parsedVal;
+            } catch {
+                if (timelineCol?.text?.trim()) existingRange = { text: timelineCol.text.trim() };
+            }
+        }
+
+        if (existingRange) {
+            itemsReport.push({
+                itemId: item.id,
+                name: item.name,
+                flexUuid,
+                status: 'SKIPPED_ALREADY_POPULATED',
+                existingTimeline: existingRange,
+            });
+            continue;
+        }
+
+        if (!flexUuid) {
+            itemsReport.push({
+                itemId: item.id,
+                name: item.name,
+                flexUuid: null,
+                status: 'SKIPPED_MISSING_UUID',
+            });
+            continue;
+        }
+
+        try {
+            const hdUrl = `${FLEX_BASE_URL}/api/element/${encodeURIComponent(flexUuid)}/header-data?codeList=plannedStartDate,plannedEndDate`;
+            const hdRes = await fetchFlexWithRetry(hdUrl);
+            const hd = await hdRes.json();
+
+            const startDate = extractIsoDate(hd?.plannedStartDate);
+            const endDate = extractIsoDate(hd?.plannedEndDate);
+
+            if (!startDate || !endDate) {
+                itemsReport.push({
+                    itemId: item.id,
+                    name: item.name,
+                    flexUuid,
+                    status: 'SKIPPED_MISSING_DATES',
+                    plannedStartDate: startDate,
+                    plannedEndDate: endDate,
+                });
+                continue;
+            }
+
+            const from = startDate <= endDate ? startDate : endDate;
+            const to = startDate <= endDate ? endDate : startDate;
+
+            itemsReport.push({
+                itemId: item.id,
+                name: item.name,
+                flexUuid,
+                status: dryRun ? 'WOULD_WRITE' : 'READY_TO_WRITE',
+                timeline: { from, to },
+            });
+
+            plannedWrites.push({
+                itemId: item.id,
+                name: item.name,
+                flexUuid,
+                from,
+                to,
+            });
+        } catch (err) {
+            itemsReport.push({
+                itemId: item.id,
+                name: item.name,
+                flexUuid,
+                status: 'ERROR_FLEX_FETCH',
+                error: err.message,
+            });
+        }
+    }
+
+    if (dryRun) {
+        const issuedAt = Date.now();
+        const expiresAt = issuedAt + BACKFILL_PLAN_TTL_MS;
+        const planDigest = plannedWrites.map(w => `${w.itemId}:${w.from}:${w.to}`).sort();
+        const planTokenOut = await signBackfillPlan({
+            boardId: EVENT_FOLDER_REGISTRY_ID,
+            columnId: REG_COL_TIMELINE,
+            afterId,
+            limit,
+            writes: planDigest,
+            iat: issuedAt,
+            exp: expiresAt,
+        });
+
+        return res.status(200).json({
+            ok: true,
+            dryRun: true,
+            boardId: EVENT_FOLDER_REGISTRY_ID,
+            columnId: REG_COL_TIMELINE,
+            totalRegistryItems: allItems.length,
+            batchCount: batch.length,
+            nextAfterId,
+            wouldWriteCount: plannedWrites.length,
+            planExpiresAt: new Date(expiresAt).toISOString(),
+            planToken: planTokenOut,
+            items: itemsReport,
+        });
+    }
+
+    // Apply writes ONLY to Event Folder Registry (18423176877) and ONLY to REG_COL_TIMELINE
+    const expectedDigest = plannedWrites.map(w => `${w.itemId}:${w.from}:${w.to}`).sort();
+    const tokenDigest = verifiedPlan?.writes || [];
+    if (
+        verifiedPlan?.boardId !== EVENT_FOLDER_REGISTRY_ID ||
+        verifiedPlan?.columnId !== REG_COL_TIMELINE ||
+        JSON.stringify(expectedDigest) !== JSON.stringify(tokenDigest)
+    ) {
+        return res.status(409).json({
+            ok: false,
+            error: 'Plan mismatch: board state or batch parameters changed since dry-run plan was signed. Re-run dryRun first.',
+        });
+    }
+
+    const writeResults = [];
+    for (const w of plannedWrites) {
+        const colPayload = {
+            [REG_COL_TIMELINE]: { from: w.from, to: w.to },
+        };
+        const mutation = `mutation {
+            change_multiple_column_values(
+                board_id: ${EVENT_FOLDER_REGISTRY_ID},
+                item_id: ${w.itemId},
+                column_values: ${JSON.stringify(JSON.stringify(colPayload))}
+            ) { id }
+        }`;
+
+        const wRes = await fetch(MONDAY_API_URL, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': MONDAY_API_KEY,
+            },
+            body: JSON.stringify({ query: mutation }),
+        });
+        const wData = await wRes.json();
+        if (wData.errors) {
+            writeResults.push({
+                itemId: w.itemId,
+                name: w.name,
+                status: 'WRITE_FAILED',
+                error: JSON.stringify(wData.errors),
+            });
+        } else {
+            writeResults.push({
+                itemId: w.itemId,
+                name: w.name,
+                timeline: { from: w.from, to: w.to },
+                status: 'WRITTEN',
+            });
+        }
+    }
+
+    return res.status(200).json({
+        ok: true,
+        dryRun: false,
+        boardId: EVENT_FOLDER_REGISTRY_ID,
+        columnId: REG_COL_TIMELINE,
+        writtenCount: writeResults.filter(r => r.status === 'WRITTEN').length,
+        nextAfterId,
+        results: writeResults,
+        skippedOrErrored: itemsReport.filter(r => r.status !== 'READY_TO_WRITE'),
+    });
+}
+
+// ================================================================
 // MAIN HANDLER
 // ================================================================
 export default async function handler(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Backfill-Secret');
 
     if (req.method === 'OPTIONS') return res.status(200).end();
     // audit-drive-folders is GET; all other actions are POST
@@ -969,6 +1358,16 @@ export default async function handler(req, res) {
             return await handleBackfillFolder(req, res);
         } catch (err) {
             console.error('[backfill-folder] ❌ Error:', err.message);
+            return res.status(500).json({ ok: false, error: err.message });
+        }
+    }
+
+    // ── Route: ?action=backfill-event-timelines ──────────────────────────────
+    if (req.query?.action === 'backfill-event-timelines') {
+        try {
+            return await handleBackfillEventTimelines(req, res);
+        } catch (err) {
+            console.error('[backfill-timelines] ❌ Error:', err.message);
             return res.status(500).json({ ok: false, error: err.message });
         }
     }
