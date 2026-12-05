@@ -1947,6 +1947,14 @@ export default async function handler(req, res) {
             console.log(`✅ SUCCESS: New project created - ID: ${resultItemId}`);
         }
 
+        // Project Event Folder link (same Vercel invocation)
+        await linkVerifiedEventFolder({
+            projectId: resultItemId, quoteId: quoteUUID,
+            flexBase: FLEX_BASE_URL, flexKey: FLEX_API_KEY, mondayKey: MONDAY_API_KEY,
+            mode: process.env.PROJECT_EVENT_FOLDER_LINK_MODE,
+            folderDefinitionId: process.env.FLEX_EVENT_DEFINITION_ID,
+        });
+
         return res.status(200).json({
             success: true,
             projectId: resultItemId,
@@ -1963,4 +1971,226 @@ export default async function handler(req, res) {
         console.error('❌ Sync Pipeline Dropout:', error);
         return res.status(500).json({ success: false, error: error.message });
     }
+}
+
+async function linkVerifiedEventFolder({
+  projectId,
+  quoteId,
+  flexBase,
+  flexKey,
+  mondayKey,
+  mode,
+  folderDefinitionId,
+  fetcher = globalThis.fetch,
+  log = console,
+}) {
+  if (mode !== 'dry-run' && mode !== 'write') return 'off';
+
+  const PROJECTS = '18415679761';
+  const REGISTRY = '18423176877';
+  const QUOTE_COL = 'text_mm4cwasc';
+  const FOLDER_COL = 'text_mm5f4g7g';
+  const REL_COL = 'board_relation_mm9rpww1';
+
+  // Keep the original rollout exceptions untouched until reviewed.
+  const EXCLUDED = new Set([
+    '13704784753', '13550671745', '12711500657', '12744746087',
+    '12744758550', '12802765534', '13048656771', '12648154791',
+    '12659212473', '13309663525', '13425521349', '13561276457',
+  ]);
+
+  const id = String(projectId ?? '');
+  const uuid = value =>
+    typeof value === 'string' &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.trim())
+      ? value.trim().toLowerCase()
+      : null;
+  const quote = uuid(quoteId);
+  const val = (item, col) => item?.column_values?.find(v => v.id === col);
+
+  const stop = (status, registryItemId) => {
+    log.info('[project-event-folder]', {
+      projectId: id,
+      status,
+      ...(registryItemId ? { registryItemId } : {}),
+    });
+    return status;
+  };
+
+  if (!/^\d+$/.test(id) || !quote) return stop('invalid_project_or_quote');
+  if (EXCLUDED.has(id)) return stop('excluded_from_rollout');
+
+  try {
+    if (!flexKey || !mondayKey || typeof flexBase !== 'string') {
+      return stop('configuration_missing');
+    }
+
+    const url = new URL(flexBase.includes('://') ? flexBase : 'https://' + flexBase);
+    if (
+      url.origin !== 'https://anticstudios.flexrentalsolutions.com' ||
+      url.username || url.password || url.search || url.hash ||
+      !/^\/(?:f5\/?)?$/.test(url.pathname)
+    ) return stop('invalid_flex_base');
+
+    // Give the optional link step one short timeout across all its requests.
+    const signal = AbortSignal.timeout(4500);
+    const readJson = async (endpoint, init) => {
+      const res = await fetcher(endpoint, { ...init, signal, redirect: 'error' });
+      if (!res.ok) throw new Error('http_' + res.status);
+      return res.json();
+    };
+    const flex = path => readJson(url.origin + '/f5/api/v1/' + path, {
+      headers: { 'X-Auth-Token': flexKey, Accept: 'application/json' },
+    });
+    const monday = async (query, variables) => {
+      const result = await readJson('https://api.monday.com/v2', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: mondayKey },
+        body: JSON.stringify({ query, variables }),
+      });
+      if (result?.errors?.length || !result?.data) throw new Error('monday_graphql_error');
+      return result.data;
+    };
+
+    const getProject = async () => {
+      const data = await monday(`query ProjectEventFolderState($id: ID!, $cols: [String!]) {
+        items(ids: [$id]) {
+          id state board { id } parent_item { id }
+          column_values(ids: $cols) {
+            id text
+            ... on BoardRelationValue { linked_item_ids }
+          }
+        }
+      }`, { id, cols: [QUOTE_COL, REL_COL] });
+
+      const item = data?.items?.[0];
+      if (
+        String(item?.id) !== id || String(item?.board?.id) !== PROJECTS ||
+        item?.state !== 'active' || item.parent_item ||
+        uuid(val(item, QUOTE_COL)?.text) !== quote
+      ) return null;
+
+      const links = val(item, REL_COL)?.linked_item_ids;
+      return Array.isArray(links) ? links.map(String) : null;
+    };
+
+    const baseline = await getProject();
+    if (baseline === null) return stop('project_not_verified');
+    if (baseline.length) return stop('existing_link_preserved');
+
+    const [element, ancestors, definitions] = await Promise.all([
+      flex('elements/' + quote),
+      flex('elements/' + quote + '/ancestors'),
+      flex('element-definitions'),
+    ]);
+
+    const normalize = value => String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!Array.isArray(definitions)) return stop('invalid_flex_definitions');
+
+    const folders = definitions.filter(d =>
+      folderDefinitionId ? d?.id === folderDefinitionId : normalize(d?.name) === 'event folder'
+    );
+    const quotes = definitions.filter(d => normalize(d?.name) === 'quote');
+    if (
+      folders.length !== 1 || !folders[0]?.id ||
+      !quotes.some(d => d?.id && d.id === element?.definition?.id) ||
+      uuid(element?.id) !== quote
+    ) return stop('invalid_flex_definition_or_quote');
+
+    if (!Array.isArray(ancestors)) return stop('invalid_flex_ancestry');
+    const chain = [element, ...ancestors];
+    const chainIds = chain.map(entry => uuid(entry?.id));
+    if (
+      chainIds.some(value => !value) ||
+      new Set(chainIds).size !== chain.length ||
+      chain.some((entry, i) =>
+        !entry?.definition?.id ||
+        (i + 1 < chain.length
+          ? uuid(entry.parent?.id) !== chainIds[i + 1]
+          : entry.parent != null)
+      )
+    ) return stop('inconsistent_flex_ancestry');
+
+    const folder = ancestors.find(entry => entry.definition.id === folders[0].id);
+    if (!folder) return stop('no_event_folder_ancestor');
+    const folderUUID = uuid(folder.id);
+
+    // Check all registry pages for duplicate UUIDs before allowing a write.
+    const selections = 'cursor items { id state parent_item { id } column_values(ids: $cols) { id text } }';
+    const cols = [FOLDER_COL];
+    const head = await monday(`query EventFolderRegistryHead($board: ID!, $cols: [String!]) {
+      boards(ids: [$board]) {
+        id columns(ids: $cols) { id type }
+        items_page(limit: 250) { ${selections} }
+      }
+    }`, { board: REGISTRY, cols });
+
+    const registry = head?.boards?.[0];
+    if (
+      String(registry?.id) !== REGISTRY ||
+      !registry.columns?.some(c => c.id === FOLDER_COL && c.type === 'text')
+    ) return stop('registry_not_verified');
+
+    const seen = new Set();
+    const matches = new Set();
+    let page = registry.items_page;
+
+    for (let pages = 0; ; pages++) {
+      if (!Array.isArray(page?.items)) return stop('registry_not_verified');
+
+      for (const row of page.items) {
+        if (
+          row.state === 'active' && !row.parent_item &&
+          uuid(val(row, FOLDER_COL)?.text) === folderUUID
+        ) matches.add(String(row.id));
+      }
+
+      if (matches.size > 1) return stop('duplicate_registry_uuid');
+      if (!page.cursor) break;
+      if (pages >= 3 || seen.has(page.cursor)) return stop('registry_scan_incomplete');
+      seen.add(page.cursor);
+
+      const next = await monday(`query EventFolderRegistryNext($cursor: String!, $cols: [String!]) {
+        next_items_page(cursor: $cursor, limit: 250) { ${selections} }
+      }`, { cursor: page.cursor, cols });
+      page = next?.next_items_page;
+    }
+
+    const [target] = matches;
+    if (!target || !/^\d+$/.test(target) || !Number.isSafeInteger(Number(target))) {
+      return stop('no_unique_registry_row');
+    }
+    if (mode === 'dry-run') return stop('would_link', target);
+
+    // Recheck just before writing to minimize the chance of replacing a manual edit.
+    const latest = await getProject();
+    if (latest === null) return stop('project_not_verified');
+    if (latest.length) return stop('existing_link_preserved');
+
+    const changed = await monday(`mutation SetProjectEventFolder(
+      $board: ID!, $item: ID!, $col: String!, $value: JSON!
+    ) {
+      change_column_value(board_id: $board, item_id: $item, column_id: $col, value: $value) { id }
+    }`, {
+      board: PROJECTS,
+      item: id,
+      col: REL_COL,
+      value: JSON.stringify({ item_ids: [Number(target)] }),
+    });
+
+    if (String(changed?.change_column_value?.id) !== id) {
+      return stop('write_not_confirmed', target);
+    }
+    return stop('linked', target);
+  } catch (err) {
+    // Never fail the existing quote sync or log credentials or response bodies.
+    const code = err?.message;
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      return stop('lookup_timed_out');
+    }
+    if (/^http_\d{3}$/.test(code ?? '') || code === 'monday_graphql_error') {
+      return stop(code);
+    }
+    return stop('link_step_failed');
+  }
 }
