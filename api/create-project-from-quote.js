@@ -173,6 +173,16 @@ function extractIsoDate(fieldVal) {
     return Number.isNaN(parsed.getTime()) ? null : match[1];
 }
 
+function buildOrderedTimelineRange(startRaw, endRaw) {
+    const startIso = extractIsoDate(startRaw);
+    const endIso = extractIsoDate(endRaw);
+    if (!startIso || !endIso) return null;
+    return {
+        from: startIso <= endIso ? startIso : endIso,
+        to: startIso <= endIso ? endIso : startIso,
+    };
+}
+
 // ================================================================
 // HELPER: Sign & verify 30-minute dry-run plan token
 // ================================================================
@@ -487,7 +497,7 @@ async function findRegistryEntry(flexEventFolderUUID) {
 // Registry board. Pass itemId to update an existing row, or null
 // to create a new one.
 // ================================================================
-async function writeRegistryEntry({ itemId, eventName, flexEventFolderUUID, driveUrl, mondayClientId, mondayVenueId }) {
+async function writeRegistryEntry({ itemId, eventName, flexEventFolderUUID, driveUrl, mondayClientId, mondayVenueId, timelineRange }) {
     const colValues = {
         [REG_COL_UUID]:   flexEventFolderUUID || '',
         [REG_COL_STATUS]: { label: driveUrl ? 'Active' : 'No Drive Folder' },
@@ -495,6 +505,9 @@ async function writeRegistryEntry({ itemId, eventName, flexEventFolderUUID, driv
     if (driveUrl)      colValues[REG_COL_DRIVE] = { url: driveUrl, text: 'Google Drive Folder' };
     if (mondayClientId) colValues[REG_COL_CLIENT] = { item_ids: [parseInt(mondayClientId, 10)] };
     if (mondayVenueId)  colValues[REG_COL_VENUE]  = { item_ids: [parseInt(mondayVenueId,  10)] };
+    if (timelineRange?.from && timelineRange?.to) {
+        colValues[REG_COL_TIMELINE] = { from: timelineRange.from, to: timelineRange.to };
+    }
 
     try {
         if (itemId) {
@@ -777,6 +790,7 @@ async function handleCreateFolder(req, res) {
     // If a registry entry already has a Drive link, reuse it entirely.
     let driveFolder    = null;
     let registryItemId = null;
+    const timelineRange = buildOrderedTimelineRange(prepDate, returnDate);
 
     // ── Resolve client + venue FIRST — needed by registry write AND propagation ─
     let mondayClientId = null;
@@ -801,6 +815,21 @@ async function handleCreateFolder(req, res) {
         console.log(`[create-folder] 📋 Registry hit — reusing existing Drive folder: ${existingEntry.driveUrl}`);
         driveFolder    = { success: true, folderUrl: existingEntry.driveUrl, folderName: existingEntry.driveFolderName, existing: true };
         registryItemId = existingEntry.itemId;
+        if (timelineRange) {
+            try {
+                await writeRegistryEntry({
+                    itemId: existingEntry.itemId,
+                    eventName: elementName,
+                    flexEventFolderUUID: elementId,
+                    driveUrl: existingEntry.driveUrl,
+                    mondayClientId: mondayClientId || null,
+                    mondayVenueId: mondayVenueId || null,
+                    timelineRange,
+                });
+            } catch (regErr) {
+                console.warn(`[create-folder] ⚠️ Registry timeline update skipped: ${regErr.message}`);
+            }
+        }
     } else {
         // Not in registry (or no Drive link yet) — create the Drive folder
         try {
@@ -818,6 +847,7 @@ async function handleCreateFolder(req, res) {
                 driveUrl:            driveFolder?.folderUrl || null,
                 mondayClientId:      mondayClientId || null,
                 mondayVenueId:       mondayVenueId  || null,
+                timelineRange,
             });
         } catch (regErr) {
             console.warn(`[create-folder] ⚠️ Registry write skipped: ${regErr.message}`);
@@ -886,8 +916,7 @@ async function handleCreateFolder(req, res) {
         flexElementName:   elementName,
         prepDate:          prepDate?.trim()   || null,
         returnDate:        returnDate?.trim()  || null,
-        clientLinked:      !!clientUUID,
-        clientFlexId:      clientUUID || null,
+        timelineRange:     timelineRange || null,
         clientLinked:      !!mondayClientId,
         clientFlexId:      clientUUID || null,
         clientMondayId:    mondayClientId || null,
@@ -1191,8 +1220,9 @@ async function handleBackfillEventTimelines(req, res) {
                 continue;
             }
 
-            const from = startDate <= endDate ? startDate : endDate;
-            const to = startDate <= endDate ? endDate : startDate;
+            const ordered = buildOrderedTimelineRange(startDate, endDate);
+            const from = ordered.from;
+            const to = ordered.to;
 
             itemsReport.push({
                 itemId: item.id,
@@ -1794,18 +1824,30 @@ export default async function handler(req, res) {
         ]);
         if (registryEntry?.driveUrl) {
             console.log(`[sync] 📋 Registry hit — Drive folder exists: ${registryEntry.driveUrl}`);
-        } else if (eventFolderUUID) {
-            // Ensure registry has an entry for this event folder (Drive link may come later via create-folder)
-            findRegistryEntry(eventFolderUUID).then(existing => {
-                if (!existing) {
-                    writeRegistryEntry({
-                        itemId: null,
-                        eventName: projectName,
-                        flexEventFolderUUID: eventFolderUUID,
-                        driveUrl: null,
-                    }).catch(e => console.warn('[sync] Registry seed failed:', e.message));
+        } else if (eventFolderUUID && !registryEntry) {
+            // Seed new registry entry with Event Timeline from Flex dates if available
+            (async () => {
+                let timelineRange = buildOrderedTimelineRange(data?.plannedStartDate, data?.plannedEndDate);
+                if (!timelineRange) {
+                    try {
+                        const folderUrl = `${FLEX_BASE_URL}/api/element/${encodeURIComponent(eventFolderUUID)}/header-data?codeList=plannedStartDate,plannedEndDate`;
+                        const folderRes = await fetchFlexWithRetry(folderUrl);
+                        const folderHd = await folderRes.json();
+                        timelineRange = buildOrderedTimelineRange(folderHd?.plannedStartDate, folderHd?.plannedEndDate);
+                    } catch (dateErr) {
+                        console.warn(`[sync] ⚠️ Registry timeline lookup skipped: ${dateErr.message}`);
+                    }
                 }
-            }).catch(() => {});
+                await writeRegistryEntry({
+                    itemId: null,
+                    eventName: projectName,
+                    flexEventFolderUUID: eventFolderUUID,
+                    driveUrl: null,
+                    mondayClientId: matchedClientId || null,
+                    mondayVenueId: matchedVenueId || null,
+                    timelineRange,
+                });
+            })().catch(e => console.warn('[sync] Registry seed failed:', e.message));
         }
 
         // ===== STEP 6: Build the unified row mapping data frame object =====
