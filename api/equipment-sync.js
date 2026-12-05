@@ -303,7 +303,25 @@ export default async function handler(req, res) {
 
   // ===== STEP 2: Fetch header data from Flex =====
   const headerTargetUUID = elementUUID || quoteUUID;
-  const headerUrl = `${FLEX_BASE_URL}/api/element/${headerTargetUUID}/header-data`;
+  const headerCodes = [
+    'eventDate',
+    'showStartDate',
+    'prepDate',
+    'loadInDate',
+    'returnDate',
+    'loadOutDate',
+    'budgetedRevenue',
+    'resolvedBudgetedRevenue',
+    'actualRevenue',
+    'resolvedActualRevenue',
+    'client',
+    'venue'
+  ];
+  const headerParams = new URLSearchParams();
+  for (const code of headerCodes) {
+    headerParams.append('codeList', code);
+  }
+  const headerUrl = `${FLEX_BASE_URL}/api/element/${headerTargetUUID}/header-data?${headerParams.toString()}`;
   console.log(`\n📡 Fetching header data: ${headerUrl}`);
 
   const headerRes = await fetch(headerUrl, {
