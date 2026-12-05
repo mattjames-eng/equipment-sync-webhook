@@ -164,7 +164,6 @@ function buildColumnValues(flexHeaderData, equipmentCount, clientItemId, venueIt
 // MAIN HANDLER
 // ================================================================
 export default async function handler(req, res) {
-
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
@@ -177,21 +176,14 @@ export default async function handler(req, res) {
   const payload = req.body;
 
   // ===== STEP 1: Extract item ID, board ID, and quote number =====
-  const itemId  = payload?.event?.pulseId   ||
-                  payload?.event?.itemId     ||
-                  payload?.pulseId           ||
-                  payload?.itemId;
-
-  const boardId = payload?.event?.boardId   ||
-                  payload?.boardId           ||
-                  PROJECTS_BOARD_ID;
+  const itemId  = payload?.event?.pulseId   || payload?.event?.itemId     || payload?.pulseId           || payload?.itemId;
+  const boardId = payload?.event?.boardId   || payload?.boardId           || PROJECTS_BOARD_ID;
 
   if (!itemId) {
     console.error('❌ No item ID in webhook payload');
     return res.status(400).json({ error: 'No item ID provided' });
   }
 
-  // Extract quote number from payload first
   let flexQuoteNumber = (
     payload?.event?.value?.value         ||
     payload?.event?.columnValue?.value   ||
@@ -200,9 +192,6 @@ export default async function handler(req, res) {
     ''
   ).trim();
 
-  // If the payload didn't include the quote number (e.g. a status column triggered
-  // the webhook instead of the Flex Quote # text column), fall back to querying
-  // monday.com directly to get the current value of that column on this item.
   if (!flexQuoteNumber) {
     console.log('ℹ️  No quote number in payload — querying monday.com for item column value...');
     try {
@@ -238,6 +227,7 @@ export default async function handler(req, res) {
   let quoteUUID         = null;
   let eventFolderUUID   = null;
   let equipmentListUUID = null;
+  let elementUUID       = null;
 
   const looksLikeQuoteNumber = flexQuoteNumber.includes('-') && flexQuoteNumber.length < 20;
 
@@ -250,7 +240,8 @@ export default async function handler(req, res) {
     });
 
     if (!searchRes.ok) {
-      const msg = `Flex search HTTP ${searchRes.status}`;
+      const errBody = await searchRes.text().catch(() => '');
+      const msg = `Flex search HTTP ${searchRes.status}${errBody ? `: ${errBody.slice(0, 300)}` : ''}`;
       console.error(`❌ ${msg}`);
       await updateMondayStatus(itemId, boardId, 'Failed', msg);
       return res.status(500).json({ error: msg });
@@ -259,12 +250,11 @@ export default async function handler(req, res) {
     const searchData = await searchRes.json();
     console.log('🔍 Raw Flex search response:', JSON.stringify(searchData, null, 2));
 
-    // Normalize to flat array regardless of response shape
     let results = [];
-    if (Array.isArray(searchData))            results = searchData;
-    else if (searchData.results)              results = searchData.results;
-    else if (Array.isArray(searchData.data))  results = searchData.data;
-    else if (searchData.data)                 results = [searchData.data];
+    if (Array.isArray(searchData))           results = searchData;
+    else if (searchData.results)             results = searchData.results;
+    else if (Array.isArray(searchData.data)) results = searchData.data;
+    else if (searchData.data)                results = [searchData.data];
 
     if (results.length === 0) {
       const msg = `Quote "${flexQuoteNumber}" not found in Flex`;
@@ -273,7 +263,6 @@ export default async function handler(req, res) {
       return res.status(404).json({ error: msg });
     }
 
-    // Classify each result by domainId
     for (const result of results) {
       const domain = (result.domainId || result.domain || result.type || '').toLowerCase();
       const id     = result.id || result.elementId || result.uuid;
@@ -283,39 +272,38 @@ export default async function handler(req, res) {
       if (['equipment-list', 'pull-sheet', 'pullsheet'].includes(domain)) {
         equipmentListUUID = id;
         console.log(`  📋 → Equipment List UUID: ${id}`);
-
       } else if (['project', 'event-folder', 'event_folder', 'folder'].includes(domain)) {
         eventFolderUUID = id;
         console.log(`  📁 → Event Folder UUID: ${id}`);
-
       } else if (['quote', 'financial-document', 'financial_document', 'financialdocument'].includes(domain)) {
         quoteUUID = id;
         console.log(`  📄 → Quote UUID: ${id}`);
-
+      } else if (domain === 'simple-project-element') {
+        elementUUID = id;
+        console.log(`  🧩 → Element UUID: ${id}`);
       } else {
         console.log(`  ❓ → Unrecognized domain "${domain}"`);
-        if (!quoteUUID) {
-          quoteUUID = id;
-          console.log(`  📄 → Quote UUID (fallback): ${id}`);
+        if (!elementUUID && !quoteUUID) {
+          elementUUID = id;
+          console.log(`  🧩 → Element UUID (fallback): ${id}`);
         }
       }
     }
 
-    if (!quoteUUID) {
+    if (!quoteUUID && !elementUUID) {
       const msg = 'Could not extract any UUID from Flex search results';
       console.error(`❌ ${msg}`);
       await updateMondayStatus(itemId, boardId, 'Failed', msg);
       return res.status(500).json({ error: msg });
     }
-
   } else {
-    // Already looks like a UUID — use it directly
     quoteUUID = flexQuoteNumber;
     console.log(`Using value directly as Quote UUID: ${quoteUUID}`);
   }
 
   // ===== STEP 2: Fetch header data from Flex =====
-  const headerUrl = `${FLEX_BASE_URL}/api/element/${quoteUUID}/header-data`;
+  const headerTargetUUID = elementUUID || quoteUUID;
+  const headerUrl = `${FLEX_BASE_URL}/api/element/${headerTargetUUID}/header-data`;
   console.log(`\n📡 Fetching header data: ${headerUrl}`);
 
   const headerRes = await fetch(headerUrl, {
@@ -323,7 +311,8 @@ export default async function handler(req, res) {
   });
 
   if (!headerRes.ok) {
-    const msg = `Flex header-data HTTP ${headerRes.status}`;
+    const errBody = await headerRes.text().catch(() => '');
+    const msg = `Flex header-data HTTP ${headerRes.status}${errBody ? `: ${errBody.slice(0, 300)}` : ''}`;
     console.error(`❌ ${msg}`);
     await updateMondayStatus(itemId, boardId, 'Failed', msg);
     return res.status(500).json({ error: msg });
@@ -333,18 +322,14 @@ export default async function handler(req, res) {
   console.log('📋 Flex header data:', JSON.stringify(flexHeaderData, null, 2));
 
   // ===== STEP 2.5: FALLBACK UUID LOOKUPS =====
-
-  // Fallback A: Event Folder UUID — try header data first, then fetch element directly
   if (!eventFolderUUID) {
-    eventFolderUUID = flexHeaderData.parentElementId ||
-                      flexHeaderData?.data?.parentElementId ||
-                      null;
+    eventFolderUUID = flexHeaderData.parentElementId || flexHeaderData?.data?.parentElementId || null;
     if (eventFolderUUID) {
       console.log(`✅ Event Folder UUID from header data: ${eventFolderUUID}`);
     } else {
       try {
         console.log(`🔍 Fetching element to get parentElementId...`);
-        const elemRes = await fetch(`${FLEX_BASE_URL}/api/element/${quoteUUID}`, {
+        const elemRes = await fetch(`${FLEX_BASE_URL}/api/element/${headerTargetUUID}`, {
           headers: { 'X-Auth-Token': FLEX_API_KEY }
         });
         if (elemRes.ok) {
@@ -365,10 +350,9 @@ export default async function handler(req, res) {
     }
   }
 
-  // Fallback B: Equipment List UUID — query Flex equipment-list endpoint by parentElementId
   if (!equipmentListUUID) {
     try {
-      const eqUrl = `${FLEX_BASE_URL}/api/equipment-list?parentElementId=${quoteUUID}&page=0&size=10`;
+      const eqUrl = `${FLEX_BASE_URL}/api/equipment-list?parentElementId=${headerTargetUUID}&page=0&size=10`;
       console.log(`🔍 Searching for equipment list: ${eqUrl}`);
       const eqRes = await fetch(eqUrl, { headers: { 'X-Auth-Token': FLEX_API_KEY } });
       if (eqRes.ok) {
@@ -389,29 +373,24 @@ export default async function handler(req, res) {
     }
   }
 
-  // Summary log
   console.log('\n📊 FINAL UUID SUMMARY:');
   console.log(`  📁 Event Folder : ${eventFolderUUID   || '❌ NOT FOUND'}`);
-  console.log(`  📄 Quote        : ${quoteUUID}`);
+  console.log(`  📄 Quote        : ${quoteUUID         || '❌ NOT FOUND'}`);
   console.log(`  📋 Equip List   : ${equipmentListUUID  || '❌ NOT FOUND'}`);
 
   // ===== STEP 3: Extract client and venue names from Flex =====
-  const clientName =
-    flexHeaderData?.data?.client?.preferredDisplayString ||
-    getValue(flexHeaderData, 'clientName')               ||
-    getValue(flexHeaderData, 'clientId')                 ||
-    null;
-
-  const venueName =
-    flexHeaderData?.data?.venue?.preferredDisplayString  ||
-    getValue(flexHeaderData, 'venueName')                ||
-    getValue(flexHeaderData, 'venueId')                  ||
-    null;
+  const clientName = flexHeaderData?.data?.client?.preferredDisplayString
+    || getValue(flexHeaderData, 'clientName')
+    || getValue(flexHeaderData, 'clientId')
+    || null;
+  const venueName = flexHeaderData?.data?.venue?.preferredDisplayString
+    || getValue(flexHeaderData, 'venueName')
+    || getValue(flexHeaderData, 'venueId')
+    || null;
 
   console.log(`\n👤 Client: ${clientName || '(none)'}`);
   console.log(`📍 Venue:  ${venueName  || '(none)'}`);
 
-  // Write raw text names to monday.com immediately (for display and PM manual linking)
   if (clientName || venueName) {
     const nameVals = {};
     if (clientName) nameVals.text_mm435rt8 = clientName;
@@ -449,7 +428,6 @@ export default async function handler(req, res) {
       if (countRes.ok) {
         const countData  = await countRes.json();
         const allNodes   = Array.isArray(countData) ? countData : [];
-        // Count only leaf nodes (actual items, not group headers)
         equipmentCount = allNodes.filter(node => node.leaf === true || node.group === false).length;
         console.log(`📦 Equipment items: ${equipmentCount}`);
       } else {
@@ -482,7 +460,6 @@ export default async function handler(req, res) {
       ) { id name }
     }
   `);
-
   console.log('monday.com result:', JSON.stringify(updateResult, null, 2));
 
   if (updateResult.errors) {
@@ -505,7 +482,7 @@ export default async function handler(req, res) {
     flexQuoteNumber,
     uuids: {
       eventFolder:   { column: 'text_mm466djv',  value: eventFolderUUID   || null },
-      quote:         { column: 'text_mm4cwasc',   value: quoteUUID },
+      quote:         { column: 'text_mm4cwasc',   value: quoteUUID         || null },
       equipmentList: { column: 'text_mm3y7xwa',   value: equipmentListUUID || null }
     },
     contacts: {
