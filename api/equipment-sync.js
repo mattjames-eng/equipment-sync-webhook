@@ -339,7 +339,7 @@ export default async function handler(req, res) {
   const flexHeaderData = await headerRes.json();
   console.log('📋 Flex header data:', JSON.stringify(flexHeaderData, null, 2));
 
-  // ===== STEP 2.5: FALLBACK UUID LOOKUPS =====
+  // ===== STEP 2.5: FALLBACK UUID LOOKUPS & PULLSHEET DEBUGGING =====
   if (!eventFolderUUID) {
     eventFolderUUID = flexHeaderData.parentElementId || flexHeaderData?.data?.parentElementId || null;
     if (eventFolderUUID) {
@@ -350,8 +350,9 @@ export default async function handler(req, res) {
         const elemRes = await fetch(`${FLEX_BASE_URL}/api/element/${headerTargetUUID}`, {
           headers: { 'X-Auth-Token': FLEX_API_KEY }
         });
+        const elemText = await elemRes.text().catch(() => '');
         if (elemRes.ok) {
-          const elemData = await elemRes.json();
+          const elemData = elemText ? JSON.parse(elemText) : {};
           console.log('Element data:', JSON.stringify(elemData, null, 2));
           eventFolderUUID = elemData.parentElementId || elemData?.data?.parentElementId || null;
           if (eventFolderUUID) {
@@ -360,7 +361,7 @@ export default async function handler(req, res) {
             console.warn('⚠️ No parentElementId — quote may be top-level');
           }
         } else {
-          console.warn(`⚠️ Element fetch returned ${elemRes.status}`);
+          console.warn(`⚠️ Element fetch returned ${elemRes.status}: ${elemText.slice(0, 300)}`);
         }
       } catch (e) {
         console.warn('⚠️ Element fallback fetch failed:', e.message);
@@ -369,25 +370,69 @@ export default async function handler(req, res) {
   }
 
   if (!equipmentListUUID) {
-    try {
-      const eqUrl = `${FLEX_BASE_URL}/api/equipment-list?parentElementId=${headerTargetUUID}&page=0&size=10`;
-      console.log(`🔍 Searching for equipment list: ${eqUrl}`);
-      const eqRes = await fetch(eqUrl, { headers: { 'X-Auth-Token': FLEX_API_KEY } });
-      if (eqRes.ok) {
-        const eqData = await eqRes.json();
-        console.log('Equipment list response:', JSON.stringify(eqData, null, 2));
-        const items = Array.isArray(eqData) ? eqData : (eqData.content || []);
-        if (items.length > 0) {
-          equipmentListUUID = items[0].id;
-          console.log(`✅ Equipment List UUID from filter: ${equipmentListUUID}`);
+    const candidateParentIds = [headerTargetUUID, quoteUUID, eventFolderUUID].filter(
+      (id, idx, arr) => id && arr.indexOf(id) === idx
+    );
+
+    for (const parentId of candidateParentIds) {
+      try {
+        const eqUrl = `${FLEX_BASE_URL}/api/equipment-list?parentElementId=${encodeURIComponent(parentId)}&page=0&size=25`;
+        console.log(`🔍 Searching for equipment list with parentElementId=${parentId}: ${eqUrl}`);
+        const eqRes = await fetch(eqUrl, { headers: { 'X-Auth-Token': FLEX_API_KEY } });
+        const eqText = await eqRes.text().catch(() => '');
+        if (eqRes.ok) {
+          const eqData = eqText ? JSON.parse(eqText) : {};
+          console.log(`Equipment list response (${parentId}):`, JSON.stringify(eqData, null, 2));
+          const items = Array.isArray(eqData) ? eqData : (eqData.content || eqData.results || []);
+          if (items.length > 0) {
+            equipmentListUUID = items[0].id || items[0].elementId || items[0].uuid;
+            console.log(`✅ Equipment List UUID from filter (${parentId}): ${equipmentListUUID}`);
+            break;
+          }
         } else {
-          console.warn('⚠️ No equipment lists found as children of this quote');
+          console.warn(`⚠️ Equipment list filter (${parentId}) returned ${eqRes.status}: ${eqText.slice(0, 300)}`);
         }
-      } else {
-        console.warn(`⚠️ Equipment list filter returned ${eqRes.status}`);
+      } catch (e) {
+        console.warn(`⚠️ Equipment list fallback fetch failed for ${parentId}:`, e.message);
       }
-    } catch (e) {
-      console.warn('⚠️ Equipment list fallback fetch failed:', e.message);
+    }
+  }
+
+  if (!equipmentListUUID) {
+    const fallbackTerms = [
+      flexHeaderData?.data?.name || flexHeaderData?.name || null,
+      'Levity - Octobot 2027'
+    ].filter((term, idx, arr) => term && arr.indexOf(term) === idx);
+
+    for (const term of fallbackTerms) {
+      try {
+        const altSearchUrl = `${FLEX_BASE_URL}/api/search?searchText=${encodeURIComponent(term)}&searchTypes=all&maxResults=25&includeDeleted=false&includeClosed=true`;
+        console.log(`🔍 Fallback Flex search for pullsheet using "${term}": ${altSearchUrl}`);
+        const altRes = await fetch(altSearchUrl, {
+          headers: { 'X-Auth-Token': FLEX_API_KEY, 'Content-Type': 'application/json' }
+        });
+        const altText = await altRes.text().catch(() => '');
+        if (!altRes.ok) {
+          console.warn(`⚠️ Fallback search ("${term}") returned ${altRes.status}: ${altText.slice(0, 300)}`);
+          continue;
+        }
+        const altData = altText ? JSON.parse(altText) : [];
+        const altList = Array.isArray(altData)
+          ? altData
+          : (altData.results || (Array.isArray(altData.data) ? altData.data : (altData.data ? [altData.data] : [])));
+        console.log(`🔍 Fallback search ("${term}") count: ${altList.length}`);
+        for (const item of altList) {
+          const d = (item.domainId || item.domain || item.type || item.searchType || '').toLowerCase();
+          console.log(`  🔎 candidate domain="${d}" searchType="${item.searchType || ''}" id=${item.id} name="${item.name || item.displayString || ''}"`);
+          if (!equipmentListUUID && (d.includes('equipment') || d.includes('pull') || d.includes('list'))) {
+            equipmentListUUID = item.id || item.elementId || item.uuid;
+            console.log(`  📋 → Matched Equipment List UUID from fallback search: ${equipmentListUUID}`);
+          }
+        }
+        if (equipmentListUUID) break;
+      } catch (e) {
+        console.warn(`⚠️ Fallback search error for "${term}":`, e.message);
+      }
     }
   }
 
