@@ -1,12 +1,12 @@
 /**
  * Flex Quote → monday.com Project Sync + Google Drive Folder Creation
- * 
- * This endpoint handles the entire creation and relationship binding loop 
+ *
+ * This endpoint handles the entire creation and relationship binding loop
  * in a single operational step to bypass background automation delays.
- * 
+ *
  * Creates Google Drive folder structure for each project
  * Writes all three Flex UUIDs (Event Folder, Quote, Equipment List) at creation time
- * 
+ *
  * Workflow:
  * 1. Safely queries Flex via GET /api/search layout guidelines
  * 2. Classifies search results to extract all three UUIDs (Event Folder, Quote, Equip List)
@@ -23,7 +23,7 @@
  *   Multiple quotes can share the same event folder UUID (same event, different scopes).
  *   ?action=create-folder creates the Flex event folder + Google Drive folder structure,
  *   then propagates dates/Drive link to any quote-based projects that already exist.
- * 
+ *
  * Author: Matt James, Antic Studios
  */
 
@@ -137,7 +137,7 @@ async function fetchFlexWithRetry(url, { maxRetries = 4, baseDelayMs = 600 } = {
             if (res.ok) return res;
 
             const bodyPreview = (await res.text().catch(() => '')).slice(0, 240);
-            const err = new Error(`Flex HTTP ${res.status}${bodyPreview ? `: ${bodyPreview}` : ''}`);
+            const err = new Error(`Flex HTTP $\{res.status\}${bodyPreview ? `: ${bodyPreview}` : ''}`);
             err.status = res.status;
 
             if (!retryableStatuses.has(res.status) || attempt === maxRetries) {
@@ -152,7 +152,7 @@ async function fetchFlexWithRetry(url, { maxRetries = 4, baseDelayMs = 600 } = {
 
         const jitter = Math.floor(Math.random() * 250);
         const delay = baseDelayMs * Math.pow(2, attempt) + jitter;
-        console.warn(`[backfill-timelines] ⚠️ Transient Flex error (${lastErr?.message}) — retry ${attempt + 1}/${maxRetries} in ${delay}ms`);
+        console.warn(`[backfill-timelines] ⚠️ Transient Flex error ($\{lastErr?.message\}) — retry $\{attempt + 1\}/$\{maxRetries\} in $\{delay\}ms`);
         await sleepMs(delay);
     }
 
@@ -169,7 +169,7 @@ function extractIsoDate(fieldVal) {
     const str = String(raw).trim();
     const match = str.match(/(\d{4}-\d{2}-\d{2})/);
     if (!match) return null;
-    const parsed = new Date(`${match[1]}T00:00:00.000Z`);
+    const parsed = new Date(`$\{match[1]\}T00:00:00.000Z`);
     return Number.isNaN(parsed.getTime()) ? null : match[1];
 }
 
@@ -190,7 +190,7 @@ async function signBackfillPlan(payloadObj) {
     const { createHmac } = await import('node:crypto');
     const encodedPayload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
     const sig = createHmac('sha256', EVENT_TIMELINE_BACKFILL_SECRET).update(encodedPayload).digest('base64url');
-    return `${encodedPayload}.${sig}`;
+    return `$\{encodedPayload\}.$\{sig\}`;
 }
 
 async function verifyBackfillPlan(planToken) {
@@ -237,7 +237,7 @@ function getProvidedSecret(req) {
 async function fetchContactNameFromFlex(uuid, fallbackDefault) {
     if (!uuid) return fallbackDefault;
     try {
-        const res = await fetch(`${FLEX_BASE_URL}/api/contact/${uuid}/identity`, {
+        const res = await fetch(`$\{FLEX_BASE_URL\}/api/contact/$\{uuid\}/identity`, {
             headers: { 'X-Auth-Token': FLEX_API_KEY, 'Accept': 'application/json' }
         });
         if (res.ok) {
@@ -245,7 +245,7 @@ async function fetchContactNameFromFlex(uuid, fallbackDefault) {
             return identityData.name || identityData.preferredDisplayString || fallbackDefault;
         }
     } catch (e) {
-        console.log(`⚠️ Identity lookup bypassed for contact UUID: ${uuid}`);
+        console.log(`⚠️ Identity lookup bypassed for contact UUID: $\{uuid\}`);
     }
     return fallbackDefault;
 }
@@ -259,12 +259,12 @@ async function findMondayUserByEmail(email) {
         const response = await fetch(MONDAY_API_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY },
-            body: JSON.stringify({ query: `query { users(emails: ["${email}"]) { id email } }` })
+            body: JSON.stringify({ query: `query \{ users(emails: ["${email\}"]) \{ id email \} }` })
         });
         const result = await response.json();
         return result.data?.users?.[0]?.id || null;
     } catch (e) {
-        console.log(`⚠️ Monday user lookup failed for: ${email}`);
+        console.log(`⚠️ Monday user lookup failed for: $\{email\}`);
         return null;
     }
 }
@@ -281,16 +281,16 @@ async function findContactByFlexUuid(flexUuid, nameFallback) {
             const response = await fetch(MONDAY_API_URL, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY },
-                body: JSON.stringify({ query: `query { items_page_by_column_values(limit: 5, board_id: ${CONTACTS_BOARD_ID}, columns: [{ column_id: "text_mm56w1vz", column_values: ["${flexUuid}"] }]) { items { id name } } }` })
+                body: JSON.stringify({ query: `query \{ items_page_by_column_values(limit: 5, board_id: ${CONTACTS_BOARD_ID\}, columns: [\{ column_id: "text_mm56w1vz", column_values: ["${flexUuid\}"] }]) \{ items { id name \} } }` })
             });
             const result = await response.json();
             const items = result.data?.items_page_by_column_values?.items || [];
             if (items.length > 0) {
-                console.log(`✅ Contact matched by Flex UUID: "${items[0].name}" (${flexUuid})`);
+                console.log(`✅ Contact matched by Flex UUID: "$\{items[0].name\}" ($\{flexUuid\})`);
                 return items[0].id;
             }
         } catch (e) {
-            console.warn(`⚠️ UUID contact lookup failed for ${flexUuid}:`, e.message);
+            console.warn(`⚠️ UUID contact lookup failed for $\{flexUuid\}:`, e.message);
         }
     }
 
@@ -299,23 +299,24 @@ async function findContactByFlexUuid(flexUuid, nameFallback) {
     // company names depending on monday's search indexing.
     if (!nameFallback || nameFallback.trim() === '' || nameFallback.includes('Unknown')) return null;
     const safeName = nameFallback.trim();
-    console.log(`🔍 UUID miss — falling back to name lookup for: "${safeName}"`);
+    console.log(`🔍 UUID miss — falling back to name lookup for: "$\{safeName\}"`);
     try {
         const response = await fetch(MONDAY_API_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY },
-            body: JSON.stringify({ query: `query { items_page_by_column_values(limit: 5, board_id: ${CONTACTS_BOARD_ID}, columns: [{ column_id: "name", column_values: ["${safeName.replace(/"/g, '\\"')}"] }]) { items { id name } } }` })
+            body: JSON.stringify({ query: `query \{ items_page_by_column_values(limit: 5, board_id: ${CONTACTS_BOARD_ID\}, columns: [\{ column_id: "name", column_values: ["${safeName.replace(/"/g, '\\"')\}"] }]) \{ items { id name \} } }` })
         });
         const result = await response.json();
         const items = result.data?.items_page_by_column_values?.items || [];
         const exactMatch = items.find(item => item.name.trim().toLowerCase() === safeName.toLowerCase());
         if (exactMatch) {
-            console.log(`✅ Contact matched by name fallback: "${exactMatch.name}"`);
+            console.log(`✅ Contact matched by name fallback: "$\{exactMatch.name\}"`);
             return exactMatch.id;
         }
     } catch (e) {
         console.error(`❌ Name fallback contact lookup failed:`, e);
     }
+
     return null;
 }
 
@@ -324,23 +325,23 @@ async function findContactByFlexUuid(flexUuid, nameFallback) {
 // ================================================================
 async function findExistingProjectByFlexNumber(flexNumber) {
     if (!flexNumber) return null;
-    console.log(`🔎 Checking for existing project with Flex number: "${flexNumber}"`);
+    console.log(`🔎 Checking for existing project with Flex number: "$\{flexNumber\}"`);
 
-    const query = `query {
+    const query = `query \{
         items_page_by_column_values(
             limit: 10,
-            board_id: ${PROJECTS_BOARD_ID},
+            board_id: ${PROJECTS_BOARD_ID\},
             columns: [
-                {
+                \{
                     column_id: "text_mm3x2yr6",
-                    column_values: ["${flexNumber.replace(/"/g, '\\"')}"]
+                    column_values: ["${flexNumber.replace(/"/g, '\\"')\}"]
                 }
             ]
-        ) {
+        ) \{
             items {
                 id
                 name
-            }
+            \}
         }
     }`;
 
@@ -354,7 +355,7 @@ async function findExistingProjectByFlexNumber(flexNumber) {
         const items = result.data?.items_page_by_column_values?.items || [];
 
         if (items.length > 0) {
-            console.log(`✅ Found existing project: "${items[0].name}" (ID: ${items[0].id})`);
+            console.log(`✅ Found existing project: "$\{items[0].name\}" (ID: $\{items[0].id\})`);
             return items[0].id;
         }
 
@@ -385,17 +386,17 @@ async function getGoogleAccessToken() {
     // Sign with RS256 using the service account private key
     const { createSign } = await import('node:crypto');
     const sign    = createSign('RSA-SHA256');
-    sign.update(`${header}.${claim}`);
+    sign.update(`$\{header\}.$\{claim\}`);
     const sig     = sign.sign(key.private_key, 'base64url');
-    const jwt     = `${header}.${claim}.${sig}`;
+    const jwt     = `$\{header\}.$\{claim\}.$\{sig\}`;
 
     const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${jwt}`,
+        body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&amp;assertion=$\{jwt\}`,
     });
     const tokenData = await tokenRes.json();
-    if (!tokenData.access_token) throw new Error(`Token exchange failed: ${JSON.stringify(tokenData)}`);
+    if (!tokenData.access_token) throw new Error(`Token exchange failed: $\{JSON.stringify(tokenData)\}`);
     return tokenData.access_token;
 }
 
@@ -409,9 +410,9 @@ async function _copyDriveFolderContents(sourceFolderId, destFolderId, authHeader
     const subfolderMap = {}; // name → new folder ID for top-level subfolders
 
     // List all direct children of source (files + subfolders)
-    const q   = encodeURIComponent(`'${sourceFolderId}' in parents and trashed = false`);
+    const q   = encodeURIComponent(`'$\{sourceFolderId\}' in parents and trashed = false`);
     const listRes = await fetch(
-        `${BASE}/files?q=${q}&fields=files(id,name,mimeType)&supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=100`,
+        `$\{BASE\}/files?q=$\{q\}&amp;fields=files(id,name,mimeType)&amp;supportsAllDrives=true&amp;includeItemsFromAllDrives=true&amp;pageSize=100`,
         { headers: authHeaders }
     );
     const { files = [] } = await listRes.json();
@@ -419,7 +420,7 @@ async function _copyDriveFolderContents(sourceFolderId, destFolderId, authHeader
     await Promise.all(files.map(async child => {
         if (child.mimeType === 'application/vnd.google-apps.folder') {
             // Create matching subfolder, then recurse
-            const subRes = await fetch(`${BASE}/files?supportsAllDrives=true&fields=id`, {
+            const subRes = await fetch(`$\{BASE\}/files?supportsAllDrives=true&amp;fields=id`, {
                 method:  'POST',
                 headers: authHeaders,
                 body:    JSON.stringify({
@@ -431,17 +432,17 @@ async function _copyDriveFolderContents(sourceFolderId, destFolderId, authHeader
             const sub = await subRes.json();
             if (sub.id) {
                 subfolderMap[child.name] = sub.id; // capture top-level subfolder
-                console.log(`  📁 Created subfolder: ${child.name} (${sub.id})`);
+                console.log(`  📁 Created subfolder: $\{child.name\} ($\{sub.id\})`);
                 await _copyDriveFolderContents(child.id, sub.id, authHeaders);
             }
         } else {
             // Copy file into destination
-            await fetch(`${BASE}/files/${child.id}/copy?supportsAllDrives=true`, {
+            await fetch(`$\{BASE\}/files/$\{child.id\}/copy?supportsAllDrives=true`, {
                 method:  'POST',
                 headers: authHeaders,
                 body:    JSON.stringify({ name: child.name, parents: [destFolderId] }),
             });
-            console.log(`  📄 Copied file: ${child.name}`);
+            console.log(`  📄 Copied file: $\{child.name\}`);
         }
     }));
 
@@ -456,16 +457,16 @@ async function _copyDriveFolderContents(sourceFolderId, destFolderId, authHeader
 async function findRegistryEntry(flexEventFolderUUID) {
     if (!flexEventFolderUUID) return null;
     try {
-        const query = `query {
+        const query = `query \{
             items_page_by_column_values(
                 limit: 5,
-                board_id: ${EVENT_FOLDER_REGISTRY_ID},
-                columns: [{ column_id: "${REG_COL_UUID}", column_values: ["${flexEventFolderUUID}"] }]
-            ) {
+                board_id: ${EVENT_FOLDER_REGISTRY_ID\},
+                columns: [\{ column_id: "${REG_COL_UUID\}", column_values: ["$\{flexEventFolderUUID\}"] }]
+            ) \{
                 items {
                     id
                     name
-                    column_values(ids: ["${REG_COL_DRIVE}"]) { id text value }
+                    column_values(ids: ["${REG_COL_DRIVE\}"]) \{ id text value \}
                 }
             }
         }`;
@@ -484,10 +485,10 @@ async function findRegistryEntry(flexEventFolderUUID) {
         if (driveCol?.value) {
             try { driveUrl = JSON.parse(driveCol.value)?.url || driveCol.text || null; } catch { driveUrl = driveCol.text || null; }
         }
-        console.log(`[registry] ✅ Found entry for UUID ${flexEventFolderUUID}: "${item.name}" | drive: ${driveUrl || 'no link yet'}`);
+        console.log(`[registry] ✅ Found entry for UUID $\{flexEventFolderUUID\}: "$\{item.name\}" | drive: $\{driveUrl || 'no link yet'\}`);
         return { itemId: item.id, driveUrl, driveFolderName: item.name };
     } catch (e) {
-        console.warn(`[registry] ⚠️ Lookup failed for ${flexEventFolderUUID}: ${e.message}`);
+        console.warn(`[registry] ⚠️ Lookup failed for $\{flexEventFolderUUID\}: $\{e.message\}`);
         return null;
     }
 }
@@ -512,37 +513,37 @@ async function writeRegistryEntry({ itemId, eventName, flexEventFolderUUID, driv
     try {
         if (itemId) {
             // Update existing row
-            const mutation = `mutation {
+            const mutation = `mutation \{
                 change_multiple_column_values(
-                    board_id:      ${EVENT_FOLDER_REGISTRY_ID},
-                    item_id:       ${itemId},
-                    column_values: ${JSON.stringify(JSON.stringify(colValues))}
-                ) { id }
+                    board_id:      ${EVENT_FOLDER_REGISTRY_ID\},
+                    item_id:       $\{itemId\},
+                    column_values: $\{JSON.stringify(JSON.stringify(colValues))\}
+                ) \{ id \}
             }`;
             const res  = await fetch(MONDAY_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY }, body: JSON.stringify({ query: mutation }) });
             const data = await res.json();
             if (data.errors) throw new Error(JSON.stringify(data.errors));
-            console.log(`[registry] ✅ Updated entry ${itemId} for "${eventName}"`);
+            console.log(`[registry] ✅ Updated entry $\{itemId\} for "$\{eventName\}"`);
             return itemId;
         } else {
             // Create new row
-            const mutation = `mutation {
+            const mutation = `mutation \{
                 create_item(
-                    board_id:      ${EVENT_FOLDER_REGISTRY_ID},
-                    group_id:      "${REG_GROUP_ACTIVE}",
-                    item_name:     ${JSON.stringify(eventName || 'Unnamed Event')},
-                    column_values: ${JSON.stringify(JSON.stringify(colValues))}
-                ) { id }
+                    board_id:      ${EVENT_FOLDER_REGISTRY_ID\},
+                    group_id:      "$\{REG_GROUP_ACTIVE\}",
+                    item_name:     $\{JSON.stringify(eventName || 'Unnamed Event')\},
+                    column_values: $\{JSON.stringify(JSON.stringify(colValues))\}
+                ) \{ id \}
             }`;
             const res  = await fetch(MONDAY_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY }, body: JSON.stringify({ query: mutation }) });
             const data = await res.json();
             if (data.errors) throw new Error(JSON.stringify(data.errors));
             const newId = data?.data?.create_item?.id;
-            console.log(`[registry] ✅ Created registry entry ${newId} for "${eventName}"`);
+            console.log(`[registry] ✅ Created registry entry $\{newId\} for "$\{eventName\}"`);
             return newId;
         }
     } catch (e) {
-        console.warn(`[registry] ⚠️ Write failed for "${eventName}": ${e.message}`);
+        console.warn(`[registry] ⚠️ Write failed for "$\{eventName\}": $\{e.message\}`);
         return null;
     }
 }
@@ -557,21 +558,21 @@ async function findExistingDriveFolder(folderName, parentFolderId, authHeaders) 
     // Escape single quotes in folder name for the Drive query
     const safeName = folderName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const q = encodeURIComponent(
-        `name = '${safeName}' and '${parentFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+        `name = '$\{safeName\}' and '$\{parentFolderId\}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
     );
     try {
         const res = await fetch(
-            `${BASE}/files?q=${q}&fields=files(id,name,webViewLink)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+            `$\{BASE\}/files?q=$\{q\}&amp;fields=files(id,name,webViewLink)&amp;supportsAllDrives=true&amp;includeItemsFromAllDrives=true`,
             { headers: authHeaders }
         );
         const data = await res.json();
         const files = data.files || [];
         if (files.length > 0) {
-            console.log(`  🔍 Existing Drive folder found: "${files[0].name}" (${files[0].id})`);
+            console.log(`  🔍 Existing Drive folder found: "$\{files[0].name\}" ($\{files[0].id\})`);
             return files[0];
         }
     } catch (e) {
-        console.warn(`⚠️ Drive folder search failed: ${e.message}`);
+        console.warn(`⚠️ Drive folder search failed: $\{e.message\}`);
     }
     return null;
 }
@@ -599,20 +600,20 @@ async function createProjectFolder(projectName, projectId, clientName, pmEmail) 
     // ── Primary path: direct Drive API (fast, no GAS cold start) ──────────
     if (GOOGLE_SERVICE_ACCOUNT_KEY) {
         try {
-            console.log(`📁 Creating Google Drive folder for: ${projectName} (direct API)`);
+            console.log(`📁 Creating Google Drive folder for: $\{projectName\} (direct API)`);
             const token   = await getGoogleAccessToken();
-            const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+            const headers = { Authorization: `Bearer $\{token\}`, 'Content-Type': 'application/json' };
 
             // ── IDEMPOTENCY CHECK: return existing folder if it already exists ──
             const existing = await findExistingDriveFolder(projectName, PARENT_FOLDER_ID, headers);
             if (existing) {
-                const folderUrl = existing.webViewLink || `https://drive.google.com/drive/folders/${existing.id}`;
-                console.log(`✅ Reusing existing Google Drive folder: ${folderUrl}`);
+                const folderUrl = existing.webViewLink || `https://drive.google.com/drive/folders/$\{existing.id\}`;
+                console.log(`✅ Reusing existing Google Drive folder: $\{folderUrl\}`);
                 return { success: true, folderId: existing.id, folderUrl, folderName: projectName, existing: true };
             }
 
             // Create root folder named exactly projectName, same as GAS
-            const rootRes = await fetch(`${BASE}/files?supportsAllDrives=true&fields=id,webViewLink`, {
+            const rootRes = await fetch(`$\{BASE\}/files?supportsAllDrives=true&amp;fields=id,webViewLink`, {
                 method:  'POST',
                 headers,
                 body:    JSON.stringify({
@@ -622,33 +623,33 @@ async function createProjectFolder(projectName, projectId, clientName, pmEmail) 
                 }),
             });
             const rootFolder = await rootRes.json();
-            if (!rootFolder.id) throw new Error(`Drive create root folder failed: ${JSON.stringify(rootFolder)}`);
-            console.log(`  📂 Created root folder: ${projectName}`);
+            if (!rootFolder.id) throw new Error(`Drive create root folder failed: $\{JSON.stringify(rootFolder)\}`);
+            console.log(`  📂 Created root folder: $\{projectName\}`);
 
             // Recursively copy template tree into new root folder and capture subfolder IDs
             const subfolderMap = await _copyDriveFolderContents(TEMPLATE_FOLDER_ID, rootFolder.id, headers);
             // Find the Contracts subfolder (starts with [CREW CONTRACTS])
             const contractsSubfolderName = Object.keys(subfolderMap).find(n => n.startsWith('[CREW CONTRACTS]'));
             const contractsFolderId  = contractsSubfolderName ? subfolderMap[contractsSubfolderName] : null;
-            const contractsFolderUrl = contractsFolderId ? `https://drive.google.com/drive/folders/${contractsFolderId}` : null;
-            if (contractsFolderId) console.log(`  📄 Contracts subfolder captured: ${contractsSubfolderName} (${contractsFolderId})`);
+            const contractsFolderUrl = contractsFolderId ? `https://drive.google.com/drive/folders/$\{contractsFolderId\}` : null;
+            if (contractsFolderId) console.log(`  📄 Contracts subfolder captured: $\{contractsSubfolderName\} ($\{contractsFolderId\})`);
 
             // Share with PM (writer access), same as GAS shareWithUser
             if (pmEmail) {
-                await fetch(`${BASE}/files/${rootFolder.id}/permissions?supportsAllDrives=true`, {
+                await fetch(`$\{BASE\}/files/$\{rootFolder.id\}/permissions?supportsAllDrives=true`, {
                     method:  'POST',
                     headers,
                     body:    JSON.stringify({ type: 'user', role: 'writer', emailAddress: pmEmail }),
-                }).catch(e => console.warn(`⚠️ Could not share Drive folder with PM: ${e.message}`));
-                console.log(`  ✅ Shared folder with PM: ${pmEmail}`);
+                }).catch(e => console.warn(`⚠️ Could not share Drive folder with PM: $\{e.message\}`));
+                console.log(`  ✅ Shared folder with PM: $\{pmEmail\}`);
             }
 
-            const folderUrl = rootFolder.webViewLink || `https://drive.google.com/drive/folders/${rootFolder.id}`;
-            console.log(`✅ Google Drive folder created: ${folderUrl}`);
+            const folderUrl = rootFolder.webViewLink || `https://drive.google.com/drive/folders/$\{rootFolder.id\}`;
+            console.log(`✅ Google Drive folder created: $\{folderUrl\}`);
             return { success: true, folderId: rootFolder.id, folderUrl, folderName: projectName, contractsFolderId, contractsFolderUrl };
 
         } catch (e) {
-            console.error(`❌ Drive API error: ${e.message}`);
+            console.error(`❌ Drive API error: $\{e.message\}`);
             // Fall through to GAS fallback
         }
     }
@@ -660,7 +661,7 @@ async function createProjectFolder(projectName, projectId, clientName, pmEmail) 
     }
 
     try {
-        console.log(`📁 Creating Google Drive folder for: ${projectName} (GAS fallback)`);
+        console.log(`📁 Creating Google Drive folder for: $\{projectName\} (GAS fallback)`);
         const response = await fetch(GOOGLE_APPS_SCRIPT_URL, {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -668,10 +669,10 @@ async function createProjectFolder(projectName, projectId, clientName, pmEmail) 
         });
         const result = await response.json();
         if (result.success) {
-            console.log(`✅ Google Drive folder created: ${result.folderUrl}`);
+            console.log(`✅ Google Drive folder created: $\{result.folderUrl\}`);
             return result;
         }
-        console.error(`❌ GAS folder creation failed: ${result.error}`);
+        console.error(`❌ GAS folder creation failed: $\{result.error\}`);
         return null;
     } catch (e) {
         console.error(`❌ Google Drive API error:`, e);
@@ -688,10 +689,10 @@ async function resolveEventFolderDefinitionId() {
     if (_cachedDefinitionId) return _cachedDefinitionId;
 
     console.log('[create-folder] 🔍 Looking up event folder definition ID...');
-    const res = await fetch(`${FLEX_BASE_URL}/api/element-definition/enabled-definitions`, {
+    const res = await fetch(`$\{FLEX_BASE_URL\}/api/element-definition/enabled-definitions`, {
         headers: { 'X-Auth-Token': FLEX_API_KEY, 'Accept': 'application/json' }
     });
-    if (!res.ok) throw new Error(`Flex element-definition lookup failed: HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`Flex element-definition lookup failed: HTTP $\{res.status\}`);
     const defs = await res.json();
 
     if (!Array.isArray(defs) || defs.length === 0) {
@@ -700,20 +701,20 @@ async function resolveEventFolderDefinitionId() {
 
     console.log('[create-folder] Available definitions:');
     for (const d of defs) {
-        console.log(`  id=${d.id}  code=${d.code}  name="${d.name}"  namePlural="${d.namePlural}"`);
+        console.log(`  id=$\{d.id\}  code=$\{d.code\}  name="$\{d.name\}"  namePlural="$\{d.namePlural\}"`);
     }
 
     const EXCLUDE = ['quote', 'equipment', 'crew', 'expense', 'task', 'session', 'manifest'];
     const PREFER  = ['event', 'project', 'folder', 'show'];
     const candidates = defs.filter(d => {
-        const h = `${d.name} ${d.namePlural} ${d.code}`.toLowerCase();
+        const h = `$\{d.name\} $\{d.namePlural\} $\{d.code\}`.toLowerCase();
         return PREFER.some(x => h.includes(x)) && !EXCLUDE.some(x => h.includes(x));
     });
 
     const chosen = candidates[0] || defs[0];
     _cachedDefinitionId = chosen.id;
-    console.log(`[create-folder] ✅ Using definition: id=${chosen.id} name="${chosen.name}"`);
-    console.log(`[create-folder] 💡 Set FLEX_EVENT_DEFINITION_ID=${chosen.id} to skip this lookup`);
+    console.log(`[create-folder] ✅ Using definition: id=$\{chosen.id\} name="$\{chosen.name\}"`);
+    console.log(`[create-folder] 💡 Set FLEX_EVENT_DEFINITION_ID=$\{chosen.id\} to skip this lookup`);
     return _cachedDefinitionId;
 }
 
@@ -740,7 +741,7 @@ async function handleCreateFolder(req, res) {
         return res.status(400).json({ error: 'returnDate must be YYYY-MM-DD format' });
     }
 
-    console.log(`\n🚀 create-folder | "${projectName}" | prep: ${prepDate || 'none'} | return: ${returnDate || 'none'} | client: ${clientName || 'none'} | venue: ${venueName || 'none'} | pm: ${pmEmail || 'none'}`);
+    console.log(`\n🚀 create-folder | "$\{projectName\}" | prep: $\{prepDate || 'none'\} | return: $\{returnDate || 'none'\} | client: $\{clientName || 'none'\} | venue: $\{venueName || 'none'\} | pm: $\{pmEmail || 'none'\}`);
 
     // ── Resolve definitionId + client UUID + venue UUID in parallel ──────────
     const [definitionId, clientUUID, venueUUID] = await Promise.all([
@@ -750,7 +751,7 @@ async function handleCreateFolder(req, res) {
     ]);
 
     // ── Build Flex payload — dates must be ISO date-time ───────────────────
-    const toFlexDT = (d, hour = 9) => d ? `${d.trim()}T${String(hour).padStart(2, '0')}:00:00.000Z` : null;
+    const toFlexDT = (d, hour = 9) => d ? `$\{d.trim()\}T$\{String(hour).padStart(2, '0')\}:00:00.000Z` : null;
     const payload = {
         definitionId,
         name:             projectName.trim(),
@@ -765,7 +766,7 @@ async function handleCreateFolder(req, res) {
 
     // ── POST to Flex /api/element ──────────────────────────────────────────
     console.log(`[create-folder] 📤 POSTing to Flex /api/element`);
-    const flexRes = await fetch(`${FLEX_BASE_URL}/api/element`, {
+    const flexRes = await fetch(`$\{FLEX_BASE_URL\}/api/element`, {
         method: 'POST',
         headers: {
             'X-Auth-Token': FLEX_API_KEY,
@@ -775,7 +776,7 @@ async function handleCreateFolder(req, res) {
         body: JSON.stringify(payload),
     });
     const flexText = await flexRes.text();
-    if (!flexRes.ok) throw new Error(`Flex POST /api/element → HTTP ${flexRes.status}: ${flexText}`);
+    if (!flexRes.ok) throw new Error(`Flex POST /api/element → HTTP $\{flexRes.status\}: $\{flexText\}`);
     const flexData = JSON.parse(flexText);
 
     // Response is ElementKeyInfo — primary key is elementId
@@ -783,8 +784,8 @@ async function handleCreateFolder(req, res) {
     const elementNumber = flexData?.elementNumber || null;
     const elementName   = flexData?.elementName   || projectName.trim();
 
-    if (!elementId) throw new Error(`Flex returned no elementId. Response: ${flexText}`);
-    console.log(`[create-folder] ✅ Flex element created: ${elementId} (${elementNumber})`);
+    if (!elementId) throw new Error(`Flex returned no elementId. Response: $\{flexText\}`);
+    console.log(`[create-folder] ✅ Flex element created: $\{elementId\} ($\{elementNumber\})`);
 
     // ── Check Event Folder Registry before touching Drive ─────────────────
     // If a registry entry already has a Drive link, reuse it entirely.
@@ -803,16 +804,16 @@ async function handleCreateFolder(req, res) {
             ? findContactByFlexUuid(venueUUID, venueName?.trim() || null)
             : Promise.resolve(null),
     ]);
-    if (mondayClientId) console.log(`[create-folder] ✅ Client resolved to monday contact: ${mondayClientId}`);
+    if (mondayClientId) console.log(`[create-folder] ✅ Client resolved to monday contact: $\{mondayClientId\}`);
     else if (clientName) console.log(`[create-folder] ⚠️ Client not found in Contacts board — relation will be empty`);
-    if (mondayVenueId)  console.log(`[create-folder] ✅ Venue resolved to monday contact: ${mondayVenueId}`);
+    if (mondayVenueId)  console.log(`[create-folder] ✅ Venue resolved to monday contact: $\{mondayVenueId\}`);
     else if (venueName) console.log(`[create-folder] ⚠️ Venue not found in Contacts board — relation will be empty`);
 
     const existingEntry = await findRegistryEntry(elementId);
 
     if (existingEntry?.driveUrl) {
         // Already in registry with a Drive link — skip creation entirely
-        console.log(`[create-folder] 📋 Registry hit — reusing existing Drive folder: ${existingEntry.driveUrl}`);
+        console.log(`[create-folder] 📋 Registry hit — reusing existing Drive folder: $\{existingEntry.driveUrl\}`);
         driveFolder    = { success: true, folderUrl: existingEntry.driveUrl, folderName: existingEntry.driveFolderName, existing: true };
         registryItemId = existingEntry.itemId;
         if (timelineRange) {
@@ -827,7 +828,7 @@ async function handleCreateFolder(req, res) {
                     timelineRange,
                 });
             } catch (regErr) {
-                console.warn(`[create-folder] ⚠️ Registry timeline update skipped: ${regErr.message}`);
+                console.warn(`[create-folder] ⚠️ Registry timeline update skipped: $\{regErr.message\}`);
             }
         }
     } else {
@@ -835,7 +836,7 @@ async function handleCreateFolder(req, res) {
         try {
             driveFolder = await createProjectFolder(projectName.trim(), elementId, clientName || '', pmEmail || '');
         } catch (driveErr) {
-            console.warn(`[create-folder] ⚠️ Drive folder skipped: ${driveErr.message}`);
+            console.warn(`[create-folder] ⚠️ Drive folder skipped: $\{driveErr.message\}`);
         }
 
         // Write to registry (create or update) — non-fatal
@@ -850,7 +851,7 @@ async function handleCreateFolder(req, res) {
                 timelineRange,
             });
         } catch (regErr) {
-            console.warn(`[create-folder] ⚠️ Registry write skipped: ${regErr.message}`);
+            console.warn(`[create-folder] ⚠️ Registry write skipped: $\{regErr.message\}`);
         }
     }
 
@@ -876,12 +877,12 @@ async function handleCreateFolder(req, res) {
 
         // Find ALL projects that already share this event folder UUID
         const existingProjects = await (async () => {
-            const q = `query {
+            const q = `query \{
                 items_page_by_column_values(
                     limit: 10,
-                    board_id: ${PROJECTS_BOARD_ID},
-                    columns: [{ column_id: "text_mm466djv", column_values: ["${elementId}"] }]
-                ) { items { id name } }
+                    board_id: ${PROJECTS_BOARD_ID\},
+                    columns: [\{ column_id: "text_mm466djv", column_values: ["${elementId\}"] }]
+                ) \{ items { id name \} }
             }`;
             const r    = await fetch(MONDAY_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY }, body: JSON.stringify({ query: q }) });
             const data = await r.json();
@@ -891,22 +892,22 @@ async function handleCreateFolder(req, res) {
         if (existingProjects.length > 0) {
             // Update ALL matching projects — each quote is its own project but they share this event folder
             await Promise.all(existingProjects.map(async (proj) => {
-                const mut = `mutation {
+                const mut = `mutation \{
                     change_multiple_column_values(
-                        board_id:      ${PROJECTS_BOARD_ID},
-                        item_id:       ${proj.id},
-                        column_values: ${JSON.stringify(JSON.stringify(dateColumnValues))}
-                    ) { id }
+                        board_id:      ${PROJECTS_BOARD_ID\},
+                        item_id:       $\{proj.id\},
+                        column_values: $\{JSON.stringify(JSON.stringify(dateColumnValues))\}
+                    ) \{ id \}
                 }`;
                 await fetch(MONDAY_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY }, body: JSON.stringify({ query: mut }) });
-                console.log(`[create-folder] ✅ Updated dates on project "${proj.name}" (${proj.id})`);
+                console.log(`[create-folder] ✅ Updated dates on project "$\{proj.name\}" ($\{proj.id\})`);
             }));
-            console.log(`[create-folder] ✅ Propagated dates/Drive link to ${existingProjects.length} project(s) for event folder ${elementId}`);
+            console.log(`[create-folder] ✅ Propagated dates/Drive link to $\{existingProjects.length\} project(s) for event folder $\{elementId\}`);
         } else {
-            console.log(`[create-folder] ℹ️ No existing projects for event folder ${elementId} — dates will be applied when quotes sync`);
+            console.log(`[create-folder] ℹ️ No existing projects for event folder $\{elementId\} — dates will be applied when quotes sync`);
         }
     } catch (mondayErr) {
-        console.warn(`[create-folder] ⚠️ monday date propagation skipped: ${mondayErr.message}`);
+        console.warn(`[create-folder] ⚠️ monday date propagation skipped: $\{mondayErr.message\}`);
     }
 
     return res.status(200).json({
@@ -935,7 +936,7 @@ async function handleCreateFolder(req, res) {
 async function resolveClientUUIDByName(clientName) {
     try {
         const encoded = encodeURIComponent(clientName);
-        const res = await fetch(`${FLEX_BASE_URL}/api/contact/search?searchText=${encoded}&size=5`, {
+        const res = await fetch(`$\{FLEX_BASE_URL\}/api/contact/search?searchText=$\{encoded\}&amp;size=5`, {
             headers: { 'X-Auth-Token': FLEX_API_KEY, 'Accept': 'application/json' }
         });
         if (!res.ok) return null;
@@ -944,10 +945,10 @@ async function resolveClientUUIDByName(clientName) {
         if (!results.length) return null;
         const exact = results.find(c => c.name?.trim().toLowerCase() === clientName.toLowerCase());
         const match = exact || results[0];
-        console.log(`[create-folder] ✅ Client resolved: "${match.name}" → ${match.id}`);
+        console.log(`[create-folder] ✅ Client resolved: "$\{match.name\}" → $\{match.id\}`);
         return match.id || null;
     } catch (err) {
-        console.warn(`[create-folder] ⚠️ Client lookup failed: ${err.message}`);
+        console.warn(`[create-folder] ⚠️ Client lookup failed: $\{err.message\}`);
         return null;
     }
 }
@@ -963,15 +964,15 @@ async function handleBackfillFolder(req, res) {
     if (!flexEventFolderUUID?.trim()) return res.status(400).json({ ok: false, error: 'flexEventFolderUUID is required' });
     if (!projectName?.trim())         return res.status(400).json({ ok: false, error: 'projectName is required' });
 
-    console.log(`\n🔄 backfill-folder | "${projectName}" | uuid: ${flexEventFolderUUID}`);
+    console.log(`\n🔄 backfill-folder | "$\{projectName\}" | uuid: $\{flexEventFolderUUID\}`);
 
     // ── Resolve monday contact IDs for client + venue in parallel ─────────────
     const [mondayClientId, mondayVenueId] = await Promise.all([
         clientName?.trim() ? findContactByFlexUuid(null, clientName.trim()) : Promise.resolve(null),
         venueName?.trim()  ? findContactByFlexUuid(null, venueName.trim())  : Promise.resolve(null),
     ]);
-    if (mondayClientId) console.log(`[backfill-folder] ✅ Client: ${clientName} → ${mondayClientId}`);
-    if (mondayVenueId)  console.log(`[backfill-folder] ✅ Venue: ${venueName} → ${mondayVenueId}`);
+    if (mondayClientId) console.log(`[backfill-folder] ✅ Client: $\{clientName\} → $\{mondayClientId\}`);
+    if (mondayVenueId)  console.log(`[backfill-folder] ✅ Venue: $\{venueName\} → $\{mondayVenueId\}`);
 
     // ── Check registry — reuse Drive link if already exists ───────────────────
     let driveFolder    = null;
@@ -979,17 +980,17 @@ async function handleBackfillFolder(req, res) {
     const existingEntry = await findRegistryEntry(flexEventFolderUUID);
 
     if (existingEntry?.driveUrl) {
-        console.log(`[backfill-folder] 📋 Drive folder already in registry — reusing: ${existingEntry.driveUrl}`);
+        console.log(`[backfill-folder] 📋 Drive folder already in registry — reusing: $\{existingEntry.driveUrl\}`);
         driveFolder    = { success: true, folderUrl: existingEntry.driveUrl, folderName: existingEntry.driveFolderName, existing: true };
         registryItemId = existingEntry.itemId;
     } else {
         // Create Drive folder from template
         try {
             driveFolder = await createProjectFolder(projectName.trim(), flexEventFolderUUID, clientName || '', pmEmail || '');
-            console.log(`[backfill-folder] ✅ Drive folder created: ${driveFolder?.folderUrl}`);
+            console.log(`[backfill-folder] ✅ Drive folder created: $\{driveFolder?.folderUrl\}`);
         } catch (driveErr) {
-            console.error(`[backfill-folder] ❌ Drive folder creation failed: ${driveErr.message}`);
-            return res.status(500).json({ ok: false, error: `Drive folder creation failed: ${driveErr.message}` });
+            console.error(`[backfill-folder] ❌ Drive folder creation failed: $\{driveErr.message\}`);
+            return res.status(500).json({ ok: false, error: `Drive folder creation failed: $\{driveErr.message\}` });
         }
 
         // Write/update registry entry
@@ -1002,9 +1003,9 @@ async function handleBackfillFolder(req, res) {
                 mondayClientId:      mondayClientId || null,
                 mondayVenueId:       mondayVenueId  || null,
             });
-            console.log(`[backfill-folder] ✅ Registry updated: ${registryItemId}`);
+            console.log(`[backfill-folder] ✅ Registry updated: $\{registryItemId\}`);
         } catch (regErr) {
-            console.warn(`[backfill-folder] ⚠️ Registry write failed (non-fatal): ${regErr.message}`);
+            console.warn(`[backfill-folder] ⚠️ Registry write failed (non-fatal): $\{regErr.message\}`);
         }
     }
 
@@ -1023,35 +1024,35 @@ async function handleBackfillFolder(req, res) {
             ...(venueName      && { text_mm43r22q:  venueName.trim()  }),
         };
 
-        const searchQ = `query {
+        const searchQ = `query \{
             items_page_by_column_values(
                 limit: 10,
-                board_id: ${PROJECTS_BOARD_ID},
-                columns: [{ column_id: "text_mm466djv", column_values: ["${flexEventFolderUUID}"] }]
-            ) { items { id name } }
+                board_id: ${PROJECTS_BOARD_ID\},
+                columns: [\{ column_id: "text_mm466djv", column_values: ["${flexEventFolderUUID\}"] }]
+            ) \{ items { id name \} }
         }`;
         const searchRes  = await fetch(MONDAY_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY }, body: JSON.stringify({ query: searchQ }) });
         const searchData = await searchRes.json();
         const projects   = searchData?.data?.items_page_by_column_values?.items || [];
 
         await Promise.all(projects.map(async proj => {
-            const mut = `mutation {
+            const mut = `mutation \{
                 change_multiple_column_values(
-                    board_id:      ${PROJECTS_BOARD_ID},
-                    item_id:       ${proj.id},
-                    column_values: ${JSON.stringify(JSON.stringify(colValues))}
-                ) { id }
+                    board_id:      ${PROJECTS_BOARD_ID\},
+                    item_id:       $\{proj.id\},
+                    column_values: $\{JSON.stringify(JSON.stringify(colValues))\}
+                ) \{ id \}
             }`;
             await fetch(MONDAY_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY }, body: JSON.stringify({ query: mut }) });
             updatedProjects.push({ id: proj.id, name: proj.name });
-            console.log(`[backfill-folder] ✅ Updated project "${proj.name}" (${proj.id})`);
+            console.log(`[backfill-folder] ✅ Updated project "$\{proj.name\}" ($\{proj.id\})`);
         }));
 
         if (projects.length === 0) {
-            console.log(`[backfill-folder] ℹ️ No Projects board items found for UUID ${flexEventFolderUUID}`);
+            console.log(`[backfill-folder] ℹ️ No Projects board items found for UUID $\{flexEventFolderUUID\}`);
         }
     } catch (propErr) {
-        console.warn(`[backfill-folder] ⚠️ Project propagation failed (non-fatal): ${propErr.message}`);
+        console.warn(`[backfill-folder] ⚠️ Project propagation failed (non-fatal): $\{propErr.message\}`);
     }
 
     return res.status(200).json({
@@ -1095,7 +1096,7 @@ async function handleBackfillEventTimelines(req, res) {
         if (!check.valid) {
             return res.status(400).json({
                 ok: false,
-                error: `Dry-run plan required before writing: ${check.reason}`,
+                error: `Dry-run plan required before writing: $\{check.reason\}`,
             });
         }
         verifiedPlan = check.plan;
@@ -1105,19 +1106,19 @@ async function handleBackfillEventTimelines(req, res) {
     const allItems = [];
     let cursor = null;
     do {
-        const cursorArg = cursor ? `, cursor: "${cursor}"` : '';
-        const query = `query {
-            boards(ids: [${EVENT_FOLDER_REGISTRY_ID}]) {
-                items_page(limit: 100${cursorArg}) {
+        const cursorArg = cursor ? `, cursor: "$\{cursor\}"` : '';
+        const query = `query \{
+            boards(ids: [${EVENT_FOLDER_REGISTRY_ID\}]) \{
+                items_page(limit: 100${cursorArg\}) \{
                     cursor
                     items {
                         id
                         name
-                        column_values(ids: ["${REG_COL_UUID}", "${REG_COL_TIMELINE}"]) {
+                        column_values(ids: ["${REG_COL_UUID\}", "$\{REG_COL_TIMELINE\}"]) \{
                             id
                             text
                             value
-                        }
+                        \}
                     }
                 }
             }
@@ -1133,7 +1134,7 @@ async function handleBackfillEventTimelines(req, res) {
         });
         const mData = await mRes.json();
         if (mData.errors) {
-            throw new Error(`monday registry query failed: ${JSON.stringify(mData.errors)}`);
+            throw new Error(`monday registry query failed: $\{JSON.stringify(mData.errors)\}`);
         }
 
         const page = mData?.data?.boards?.[0]?.items_page;
@@ -1201,7 +1202,7 @@ async function handleBackfillEventTimelines(req, res) {
         }
 
         try {
-            const hdUrl = `${FLEX_BASE_URL}/api/element/${encodeURIComponent(flexUuid)}/header-data?codeList=plannedStartDate,plannedEndDate`;
+            const hdUrl = `$\{FLEX_BASE_URL\}/api/element/$\{encodeURIComponent(flexUuid)\}/header-data?codeList=plannedStartDate,plannedEndDate`;
             const hdRes = await fetchFlexWithRetry(hdUrl);
             const hd = await hdRes.json();
 
@@ -1253,7 +1254,7 @@ async function handleBackfillEventTimelines(req, res) {
     if (dryRun) {
         const issuedAt = Date.now();
         const expiresAt = issuedAt + BACKFILL_PLAN_TTL_MS;
-        const planDigest = plannedWrites.map(w => `${w.itemId}:${w.from}:${w.to}`).sort();
+        const planDigest = plannedWrites.map(w => `$\{w.itemId\}:$\{w.from\}:$\{w.to\}`).sort();
         const planTokenOut = await signBackfillPlan({
             boardId: EVENT_FOLDER_REGISTRY_ID,
             columnId: REG_COL_TIMELINE,
@@ -1280,7 +1281,7 @@ async function handleBackfillEventTimelines(req, res) {
     }
 
     // Apply writes ONLY to Event Folder Registry (18423176877) and ONLY to REG_COL_TIMELINE
-    const expectedDigest = plannedWrites.map(w => `${w.itemId}:${w.from}:${w.to}`).sort();
+    const expectedDigest = plannedWrites.map(w => `$\{w.itemId\}:$\{w.from\}:$\{w.to\}`).sort();
     const tokenDigest = verifiedPlan?.writes || [];
     if (
         verifiedPlan?.boardId !== EVENT_FOLDER_REGISTRY_ID ||
@@ -1298,12 +1299,12 @@ async function handleBackfillEventTimelines(req, res) {
         const colPayload = {
             [REG_COL_TIMELINE]: { from: w.from, to: w.to },
         };
-        const mutation = `mutation {
+        const mutation = `mutation \{
             change_multiple_column_values(
-                board_id: ${EVENT_FOLDER_REGISTRY_ID},
-                item_id: ${w.itemId},
-                column_values: ${JSON.stringify(JSON.stringify(colPayload))}
-            ) { id }
+                board_id: ${EVENT_FOLDER_REGISTRY_ID\},
+                item_id: $\{w.itemId\},
+                column_values: $\{JSON.stringify(JSON.stringify(colPayload))\}
+            ) \{ id \}
         }`;
 
         const wRes = await fetch(MONDAY_API_URL, {
@@ -1343,6 +1344,185 @@ async function handleBackfillEventTimelines(req, res) {
         skippedOrErrored: itemsReport.filter(r => r.status !== 'READY_TO_WRITE'),
     });
 }
+
+// ▼▼▼ NEW: sync-folder-names handler — START ▼▼▼
+// ================================================================
+// ACTION HANDLER: ?action=sync-folder-names
+// Renames Event Folder Registry rows (18423176877) to match the CURRENT
+// Flex event folder name, matched by Flex Event Folder UUID.
+// Only ever writes the item NAME on the registry board.
+// NEVER touches PROJECTS_BOARD_ID (18415679761) or the Drive folder.
+//
+// Same safety pattern as backfill-event-timelines:
+//   - requires EVENT_TIMELINE_BACKFILL_SECRET
+//   - defaults to dryRun; apply needs the signed planToken from a dry run
+//
+// POST /api/create-project-from-quote?action=sync-folder-names
+// Body: { dryRun?: true, limit?: 10 (max 60), afterId?, planToken? }
+// ================================================================
+async function handleSyncFolderNames(req, res) {
+    if (!EVENT_TIMELINE_BACKFILL_SECRET) {
+        return res.status(500).json({ ok: false, error: 'EVENT_TIMELINE_BACKFILL_SECRET is not configured' });
+    }
+    const providedSecret = getProvidedSecret(req);
+    if (!providedSecret || providedSecret !== EVENT_TIMELINE_BACKFILL_SECRET) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized: invalid or missing backfill secret' });
+    }
+
+    const body      = req.body && typeof req.body === 'object' ? req.body : {};
+    const dryRun    = body.dryRun !== false; // default to dry-run for safety
+    const limit     = Math.min(Math.max(parseInt(body.limit ?? req.query?.limit ?? 10, 10) || 10, 1), 60);
+    const afterId   = (body.afterId ?? req.query?.afterId) ? String(body.afterId ?? req.query?.afterId).trim() : null;
+    const planToken = body.planToken || null;
+    const NAME_PLAN_COLUMN = 'name';
+
+    let verifiedPlan = null;
+    if (!dryRun) {
+        const check = await verifyBackfillPlan(planToken);
+        if (!check.valid) {
+            return res.status(400).json({ ok: false, error: 'Dry-run plan required before writing: ' + check.reason });
+        }
+        verifiedPlan = check.plan;
+    }
+
+    const normName = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+    // 1. All registry rows (id, name, UUID)
+    const allItems = [];
+    let cursor = null;
+    do {
+        const cursorArg = cursor ? ', cursor: "' + cursor + '"' : '';
+        const query = 'query { boards(ids: [' + EVENT_FOLDER_REGISTRY_ID + ']) { items_page(limit: 100' + cursorArg + ') { cursor items { id name column_values(ids: ["' + REG_COL_UUID + '"]) { id text } } } } }';
+        const mRes  = await fetch(MONDAY_API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY },
+            body: JSON.stringify({ query }),
+        });
+        const mData = await mRes.json();
+        if (mData.errors) throw new Error('monday registry query failed: ' + JSON.stringify(mData.errors));
+        const page = mData?.data?.boards?.[0]?.items_page;
+        cursor = page?.cursor || null;
+        for (const item of (page?.items || [])) allItems.push(item);
+    } while (cursor);
+
+    allItems.sort((a, b) => Number(a.id) - Number(b.id));
+    let candidates = allItems;
+    if (afterId) {
+        const afterNum = Number(afterId);
+        candidates = allItems.filter(i => Number(i.id) > afterNum);
+    }
+    const batch       = candidates.slice(0, limit);
+    const nextAfterId = candidates.length > limit && batch.length > 0 ? String(batch[batch.length - 1].id) : null;
+
+    // 2. Compare each row to the current Flex folder name (5 Flex calls at a time)
+    const itemsReport   = [];
+    const plannedWrites = [];
+
+    const inspect = async (item) => {
+        const flexUuid = item.column_values?.find(c => c.id === REG_COL_UUID)?.text?.trim() || null;
+        const base     = { itemId: item.id, flexUuid, currentName: item.name };
+        if (!flexUuid) return { report: { ...base, status: 'SKIPPED_MISSING_UUID' } };
+        try {
+            const hdUrl = FLEX_BASE_URL + '/api/element/' + encodeURIComponent(flexUuid) + '/header-data?codeList=name';
+            const hdRes = await fetchFlexWithRetry(hdUrl);
+            const hd    = await hdRes.json();
+            const flexName = normName(deepExtractName(hd?.name));
+            if (!flexName) return { report: { ...base, status: 'SKIPPED_EMPTY_FLEX_NAME' } };
+            if (flexName === normName(item.name)) return { report: { ...base, status: 'UNCHANGED' } };
+            return {
+                report: { ...base, status: dryRun ? 'WOULD_RENAME' : 'READY_TO_RENAME', newName: flexName },
+                write:  { itemId: item.id, flexUuid, oldName: item.name, newName: flexName },
+            };
+        } catch (err) {
+            return { report: { ...base, status: 'ERROR_FLEX_FETCH', error: err.message } };
+        }
+    };
+
+    const CONCURRENCY = 5;
+    for (let i = 0; i < batch.length; i += CONCURRENCY) {
+        const wave = await Promise.all(batch.slice(i, i + CONCURRENCY).map(inspect));
+        for (const r of wave) {
+            itemsReport.push(r.report);
+            if (r.write) plannedWrites.push(r.write);
+        }
+    }
+
+    const planDigest = plannedWrites.map(w => w.itemId + '=>' + w.newName).sort();
+
+    // 3. Dry run: report + signed 30-minute plan
+    if (dryRun) {
+        const issuedAt  = Date.now();
+        const expiresAt = issuedAt + BACKFILL_PLAN_TTL_MS;
+        const planTokenOut = await signBackfillPlan({
+            boardId:  EVENT_FOLDER_REGISTRY_ID,
+            columnId: NAME_PLAN_COLUMN,
+            afterId,
+            limit,
+            writes: planDigest,
+            iat: issuedAt,
+            exp: expiresAt,
+        });
+        return res.status(200).json({
+            ok: true,
+            dryRun: true,
+            boardId: EVENT_FOLDER_REGISTRY_ID,
+            totalRegistryItems: allItems.length,
+            batchCount: batch.length,
+            nextAfterId,
+            wouldRenameCount: plannedWrites.length,
+            planExpiresAt: new Date(expiresAt).toISOString(),
+            planToken: planTokenOut,
+            items: itemsReport,
+        });
+    }
+
+    // 4. Apply: only if live state still matches the signed dry-run plan
+    if (
+        verifiedPlan?.boardId  !== EVENT_FOLDER_REGISTRY_ID ||
+        verifiedPlan?.columnId !== NAME_PLAN_COLUMN ||
+        (verifiedPlan?.afterId ?? null) !== afterId ||
+        verifiedPlan?.limit    !== limit ||
+        JSON.stringify(planDigest) !== JSON.stringify(verifiedPlan?.writes || [])
+    ) {
+        return res.status(409).json({
+            ok: false,
+            error: 'Plan mismatch: Flex names, registry names, or batch parameters changed since the dry-run plan was signed. Re-run dryRun first.',
+        });
+    }
+
+    const writeResults = [];
+    for (const w of plannedWrites) {
+        const colPayload = { name: w.newName };
+        const mutation = 'mutation { change_multiple_column_values(board_id: ' + EVENT_FOLDER_REGISTRY_ID + ', item_id: ' + w.itemId + ', column_values: ' + JSON.stringify(JSON.stringify(colPayload)) + ') { id } }';
+        try {
+            const wRes  = await fetch(MONDAY_API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': MONDAY_API_KEY },
+                body: JSON.stringify({ query: mutation }),
+            });
+            const wData = await wRes.json();
+            if (wData.errors) {
+                writeResults.push({ itemId: w.itemId, oldName: w.oldName, newName: w.newName, status: 'WRITE_FAILED', error: JSON.stringify(wData.errors) });
+            } else {
+                console.log('[sync-folder-names] ✅ Renamed ' + w.itemId + ': "' + w.oldName + '" -> "' + w.newName + '"');
+                writeResults.push({ itemId: w.itemId, oldName: w.oldName, newName: w.newName, status: 'RENAMED' });
+            }
+        } catch (e) {
+            writeResults.push({ itemId: w.itemId, oldName: w.oldName, newName: w.newName, status: 'WRITE_FAILED', error: e.message });
+        }
+    }
+
+    return res.status(200).json({
+        ok: true,
+        dryRun: false,
+        boardId: EVENT_FOLDER_REGISTRY_ID,
+        renamedCount: writeResults.filter(r => r.status === 'RENAMED').length,
+        nextAfterId,
+        results: writeResults,
+        skippedOrErrored: itemsReport.filter(r => r.status !== 'READY_TO_RENAME' && r.status !== 'UNCHANGED'),
+    });
+}
+// ▲▲▲ NEW: sync-folder-names handler — END ▲▲▲
 
 // ================================================================
 // MAIN HANDLER
@@ -1402,6 +1582,18 @@ export default async function handler(req, res) {
         }
     }
 
+    // ▼▼▼ NEW: sync-folder-names route — START ▼▼▼
+    // ── Route: ?action=sync-folder-names ─────────────────────────────────────
+    if (req.query?.action === 'sync-folder-names') {
+        try {
+            return await handleSyncFolderNames(req, res);
+        } catch (err) {
+            console.error('[sync-folder-names] ❌ Error:', err.message);
+            return res.status(500).json({ ok: false, error: err.message });
+        }
+    }
+    // ▲▲▲ NEW: sync-folder-names route — END ▲▲▲
+
     // ── Route: ?action=sync-budget ────────────────────────────────────────────
     // Fast, targeted budget sync for the Vibe app to call after a quote is created
     // or repriced in Flex. No Flex search needed — uses UUIDs directly.
@@ -1419,27 +1611,27 @@ export default async function handler(req, res) {
             if (!mondayItemId) return res.status(400).json({ ok: false, error: 'mondayItemId is required' });
             if (!quoteUUID)    return res.status(400).json({ ok: false, error: 'quoteUUID is required' });
 
-            console.log(`\n💰 sync-budget | item: ${mondayItemId} | quote: ${quoteUUID}`);
+            console.log(`\n💰 sync-budget | item: $\{mondayItemId\} | quote: $\{quoteUUID\}`);
 
             // Fetch only totalPrice from Flex header-data — fast, single field
             const hdRes = await fetch(
-                `${FLEX_BASE_URL}/api/element/${quoteUUID}/header-data?codeList=totalPrice`,
+                `$\{FLEX_BASE_URL\}/api/element/$\{quoteUUID\}/header-data?codeList=totalPrice`,
                 { headers: { 'X-Auth-Token': FLEX_API_KEY, 'Accept': 'application/json' } }
             );
-            if (!hdRes.ok) throw new Error(`Flex header-data returned HTTP ${hdRes.status}`);
+            if (!hdRes.ok) throw new Error(`Flex header-data returned HTTP $\{hdRes.status\}`);
             const hd = await hdRes.json();
 
             const budget = extractFlexNumericValue(hd?.totalPrice);
-            console.log(`[sync-budget] 💵 totalPrice from Flex: ${budget}`);
+            console.log(`[sync-budget] 💵 totalPrice from Flex: $\{budget\}`);
 
             // Write to Estimated Budget column on the Projects board
-            const mutation = `mutation {
+            const mutation = `mutation \{
                 change_column_value(
-                    board_id:  ${PROJECTS_BOARD_ID},
-                    item_id:   ${mondayItemId},
+                    board_id:  ${PROJECTS_BOARD_ID\},
+                    item_id:   $\{mondayItemId\},
                     column_id: "numeric_mm3xzncg",
-                    value:     ${JSON.stringify(String(budget))}
-                ) { id }
+                    value:     $\{JSON.stringify(String(budget))\}
+                ) \{ id \}
             }`;
 
             const mutRes = await fetch(MONDAY_API_URL, {
@@ -1448,14 +1640,14 @@ export default async function handler(req, res) {
                 body:    JSON.stringify({ query: mutation })
             });
             const mutData = await mutRes.json();
-            if (mutData.errors) throw new Error(`monday mutation failed: ${JSON.stringify(mutData.errors)}`);
+            if (mutData.errors) throw new Error(`monday mutation failed: $\{JSON.stringify(mutData.errors)\}`);
 
-            console.log(`[sync-budget] ✅ Estimated Budget updated → $${budget} on item ${mondayItemId}`);
-            return res.status(200).json({ ok: true, itemId: mondayItemId, budget });
+            console.log(`[sync-budget] ✅ Estimated Budget updated → $$\{budget\} on item $\{mondayItemId\}`);
+            return res.status(200).json(\{ ok: true, itemId: mondayItemId, budget \});
 
-        } catch (err) {
+        } catch (err) \{
             console.error('[sync-budget] ❌ Error:', err.message);
-            return res.status(500).json({ ok: false, error: err.message });
+            return res.status(500).json({ ok: false, error: err.message \});
         }
     }
 
@@ -1464,12 +1656,12 @@ export default async function handler(req, res) {
     // folder exists for each project and optionally writes back the URL.
     //
     // GET /api/create-project-from-quote?action=audit-drive-folders
-    //   ?fix=true&dryRun=false  → write found Drive URLs to the Google Drive Folder column
-    //   ?group=<group_id>       → scope to one board group
+    //   ?fix=true&amp;dryRun=false  → write found Drive URLs to the Google Drive Folder column
+    //   ?group=       → scope to one board group
     //   ?dryRun=true (default)  → report only, no writes
     //
-    // Returns: { ok, mode, summary, results[] }
-    if (req.query?.action === 'audit-drive-folders') {
+    // Returns: \{ ok, mode, summary, results[] \}
+ if (req.query?.action === 'audit-drive-folders') {
         const fix         = req.query?.fix     === 'true';
         const dryRun      = req.query?.dryRun  !== 'false'; // safe default
         const groupFilter = req.query?.group   || null;
