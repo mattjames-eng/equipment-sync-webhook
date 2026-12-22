@@ -821,8 +821,223 @@ export default async function handler(req, res) {
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// EVENT FOLDER REGISTRY SYNC — helpers (called from Phase 3.6 inside runImport)
+// Keeps every ACTIVE row on the Event Folder Registry in step with Flex:
+//   name · Event Timeline · Client · Venue
+// and moves rows to "Archived Events" when the Flex folder was deleted or cancelled.
+// Matches on Flex Event Folder UUID. Never touches the Projects board or Drive.
+// ══════════════════════════════════════════════════════════════════════════════
+const REG_COL_TIMELINE       = process.env.EVENT_TIMELINE_COLUMN_ID || 'timerange_mm9qzdjh';
+const REG_COL_CLIENT         = 'board_relation_mm5g4wtd';
+const REG_COL_VENUE          = 'board_relation_mm5gaek9';
+const REG_GROUP_ARCHIVED     = 'group_mm5fjev3';   // Archived Events group
+const REG_STATUS_ARCHIVED    = 'Archived';         // Folder Status label
+const FOLDER_CANCELLED_RE    = /cancel/i;          // Flex folder status names that count as cancelled
+const MAX_ARCHIVES_PER_RUN   = 10;                 // safety: if more than this would archive, hold ALL back
+
+const regNorm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+function regIso(field) {
+  const raw = deepExtractName(field) || (field && typeof field === 'object' ? (field.data || field.date || field.value || null) : null);
+  const m = raw ? String(raw).match(/(\d{4}-\d{2}-\d{2})/) : null;
+  return m ? m[1] : null;
+}
+
+function regRange(startRaw, endRaw) {
+  const s = regIso(startRaw), e = regIso(endRaw);
+  if (!s || !e) return null;
+  return s <= e ? { from: s, to: e } : { from: e, to: s };
+}
+
+// Flex GET that reports the HTTP status instead of throwing (so a 404 can mean "deleted")
+async function regFlexGet(path, tries = 2) {
+  let last = { ok: false, status: 0, json: null };
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await fetch(`${FLEX_BASE_URL}${path}`, {
+        headers: { 'X-Auth-Token': FLEX_API_KEY, 'Accept': 'application/json', 'Content-Type': 'application/json' }
+      });
+      if (res.ok) return { ok: true, status: res.status, json: await res.json() };
+      last = { ok: false, status: res.status, json: null };
+      if (![429, 500, 502, 503, 504, 520, 522, 524].includes(res.status)) return last;
+    } catch (e) {
+      last = { ok: false, status: 0, json: null, error: e.message };
+    }
+    await new Promise(r => setTimeout(r, 400 * (i + 1)));
+  }
+  return last;
+}
+
+// One look at a Flex event folder: current name, dates, client/venue, status
+async function fetchFolderSnapshot(uuid) {
+  const hdRes = await regFlexGet(`/api/element/${encodeURIComponent(uuid)}/header-data?codeList=name,plannedStartDate,plannedEndDate,clientId,venueId`);
+  if (!hdRes.ok) {
+    // ONLY a clean 404/410 counts as deleted. Timeouts / 5xx never archive anything.
+    if (hdRes.status === 404 || hdRes.status === 410) return { state: 'deleted', httpStatus: hdRes.status };
+    return { state: 'error', error: `Flex HTTP ${hdRes.status || 'network'}${hdRes.error ? ': ' + hdRes.error : ''}` };
+  }
+  const hd = hdRes.json || {};
+
+  // Status + deleted flag are best-effort. If this call fails we simply don't archive.
+  let statusRaw = null, deletedFlag = false;
+  const el = await regFlexGet(`/api/element/${encodeURIComponent(uuid)}`);
+  if (el.ok && el.json) {
+    const j = el.json;
+    const cand = j.status?.name ?? j.statusName ?? j.elementStatus?.name ?? (typeof j.status === 'string' ? j.status : null) ?? j.data?.status?.name ?? null;
+    statusRaw   = cand ? String(cand).trim() : null;
+    deletedFlag = j.deleted === true || j.isDeleted === true;
+  }
+  if (deletedFlag) return { state: 'deleted', httpStatus: 200 };
+
+  return {
+    state:      'ok',
+    name:       regNorm(deepExtractName(hd.name)),
+    range:      regRange(hd.plannedStartDate, hd.plannedEndDate),
+    clientUUID: extractUuid(hd.clientId),
+    venueUUID:  extractUuid(hd.venueId),
+    clientName: deepExtractName(hd.clientId),
+    venueName:  deepExtractName(hd.venueId),
+    statusRaw,
+    cancelled:  FOLDER_CANCELLED_RE.test(statusRaw || ''),
+  };
+}
+
+function regLinkedIds(col) {
+  try {
+    const v = col?.value ? JSON.parse(col.value) : null;
+    return (v?.linkedPulseIds || []).map(x => String(x.linkedPulseId));
+  } catch { return []; }
+}
+
+async function loadRegistryRows() {
+  const rows = [];
+  let cursor = null;
+  do {
+    const cursorClause = cursor ? `, cursor: "${cursor}"` : '';
+    const data = await mondayRequest(`
+      query {
+        boards(ids: [${EVENT_FOLDER_REGISTRY_ID}]) {
+          items_page(limit: 100${cursorClause}) {
+            cursor
+            items {
+              id name group { id }
+              column_values(ids: ["${REG_COL_UUID}", "${REG_COL_TIMELINE}", "${REG_COL_CLIENT}", "${REG_COL_VENUE}"]) { id text value }
+            }
+          }
+        }
+      }
+    `);
+    const page = data?.boards?.[0]?.items_page;
+    for (const item of (page?.items || [])) {
+      const col = id => item.column_values?.find(c => c.id === id);
+      let tl = null;
+      try { const v = col(REG_COL_TIMELINE)?.value ? JSON.parse(col(REG_COL_TIMELINE).value) : null; if (v?.from && v?.to) tl = { from: v.from, to: v.to }; } catch { /* ignore */ }
+      rows.push({
+        id: item.id, name: item.name, group: item.group?.id || null,
+        uuid: col(REG_COL_UUID)?.text?.trim() || null,
+        timeline: tl,
+        clientIds: regLinkedIds(col(REG_COL_CLIENT)),
+        venueIds:  regLinkedIds(col(REG_COL_VENUE)),
+      });
+    }
+    cursor = page?.cursor || null;
+  } while (cursor);
+  return rows;
+}
+
+async function syncEventFolderRegistry({ dryRun, deadlineAt }) {
+  const all    = await loadRegistryRows();
+  const active = all.filter(r => r.group === REG_GROUP_ACTIVE && r.uuid);
+  const summary = {
+    dryRun, totalRows: all.length, checked: 0,
+    skippedArchivedGroup: all.filter(r => r.group !== REG_GROUP_ACTIVE).length,
+    skippedNoUuid: all.filter(r => r.group === REG_GROUP_ACTIVE && !r.uuid).length,
+    unchanged: 0, renamed: 0, timelineUpdated: 0, clientUpdated: 0, venueUpdated: 0,
+    archived: 0, archiveHeldBack: false, errors: 0, ranOutOfTime: false,
+    flexStatusCounts: {}, details: [],
+  };
+  console.log(`[registry-sync] Phase 3.6: ${active.length} active rows to check (dryRun=${dryRun})`);
+
+  const plans = [];
+  const CONC = 5;
+  for (let i = 0; i < active.length; i += CONC) {
+    if (Date.now() > deadlineAt) { summary.ranOutOfTime = true; break; }
+    const wave = await Promise.all(active.slice(i, i + CONC).map(async row => {
+      try {
+        const snap = await fetchFolderSnapshot(row.uuid);
+        if (snap.state === 'error') return { row, error: snap.error };
+        if (snap.state === 'deleted') return { row, archive: 'deleted in Flex' };
+        summary.flexStatusCounts[snap.statusRaw || '(none)'] = (summary.flexStatusCounts[snap.statusRaw || '(none)'] || 0) + 1;
+        if (snap.cancelled) return { row, archive: `Flex status "${snap.statusRaw}"` };
+
+        const updates = {}; const changes = [];
+        if (snap.name && regNorm(snap.name) !== regNorm(row.name)) { updates.name = snap.name; changes.push(`name: "${row.name}" → "${snap.name}"`); }
+        if (snap.range && (!row.timeline || row.timeline.from !== snap.range.from || row.timeline.to !== snap.range.to)) {
+          updates[REG_COL_TIMELINE] = snap.range;
+          changes.push(`timeline: ${row.timeline ? row.timeline.from + '→' + row.timeline.to : '(blank)'} → ${snap.range.from}→${snap.range.to}`);
+        }
+        const [cid, vid] = await Promise.all([
+          (snap.clientUUID || snap.clientName) ? findContactByFlexUuid(snap.clientUUID, snap.clientName) : null,
+          (snap.venueUUID  || snap.venueName)  ? findContactByFlexUuid(snap.venueUUID,  snap.venueName)  : null,
+        ]);
+        // Only relink when the contact resolved AND isn't already linked. An unresolved contact never clears a link.
+        if (cid && !row.clientIds.includes(String(cid))) { updates[REG_COL_CLIENT] = { item_ids: [parseInt(cid, 10)] }; changes.push('client relinked'); }
+        if (vid && !row.venueIds.includes(String(vid)))  { updates[REG_COL_VENUE]  = { item_ids: [parseInt(vid, 10)] }; changes.push('venue relinked'); }
+        return { row, updates, changes };
+      } catch (e) { return { row, error: e.message }; }
+    }));
+    plans.push(...wave);
+    summary.checked += wave.length;
+    if (i + CONC < active.length) await new Promise(r => setTimeout(r, 200));
+  }
+
+  const toArchive = plans.filter(p => p.archive);
+  if (toArchive.length > MAX_ARCHIVES_PER_RUN) {
+    summary.archiveHeldBack = true;
+    console.warn(`[registry-sync] ⚠️ ${toArchive.length} rows would archive (> ${MAX_ARCHIVES_PER_RUN}) — holding ALL archives back, check Flex`);
+  }
+
+  for (const p of plans) {
+    const { row } = p;
+    if (p.error) { summary.errors++; summary.details.push({ itemId: row.id, name: row.name, status: 'error', error: p.error }); continue; }
+
+    if (p.archive) {
+      if (summary.archiveHeldBack) { summary.details.push({ itemId: row.id, name: row.name, status: 'archive-held-back', reason: p.archive }); continue; }
+      try {
+        if (!dryRun) {
+          await mondayRequest(`mutation { change_multiple_column_values(board_id: ${EVENT_FOLDER_REGISTRY_ID}, item_id: ${row.id}, column_values: ${JSON.stringify(JSON.stringify({ [REG_COL_STATUS]: { label: REG_STATUS_ARCHIVED } }))}) { id } }`);
+          await mondayRequest(`mutation { move_item_to_group(item_id: ${row.id}, group_id: "${REG_GROUP_ARCHIVED}") { id } }`);
+          console.log(`[registry-sync] 🗃️ Archived "${row.name}" (${row.id}) — ${p.archive}`);
+        }
+        summary.archived++;
+        summary.details.push({ itemId: row.id, name: row.name, status: dryRun ? 'would-archive' : 'archived', reason: p.archive });
+      } catch (e) { summary.errors++; summary.details.push({ itemId: row.id, name: row.name, status: 'error', error: e.message }); }
+      continue;
+    }
+
+    if (!p.changes.length) { summary.unchanged++; continue; }
+    try {
+      if (!dryRun) {
+        await mondayRequest(`mutation { change_multiple_column_values(board_id: ${EVENT_FOLDER_REGISTRY_ID}, item_id: ${row.id}, column_values: ${JSON.stringify(JSON.stringify(p.updates))}) { id } }`);
+        console.log(`[registry-sync] ✅ Updated ${row.id}: ${p.changes.join(' | ')}`);
+      }
+      if (p.updates.name) summary.renamed++;
+      if (p.updates[REG_COL_TIMELINE]) summary.timelineUpdated++;
+      if (p.updates[REG_COL_CLIENT]) summary.clientUpdated++;
+      if (p.updates[REG_COL_VENUE]) summary.venueUpdated++;
+      summary.details.push({ itemId: row.id, name: row.name, status: dryRun ? 'would-update' : 'updated', changes: p.changes });
+    } catch (e) { summary.errors++; summary.details.push({ itemId: row.id, name: row.name, status: 'error', error: e.message }); }
+  }
+
+  console.log(`[registry-sync] Done — checked ${summary.checked}, renamed ${summary.renamed}, timelines ${summary.timelineUpdated}, archived ${summary.archived}, errors ${summary.errors}`);
+  return summary;
+}
+
 // ── Core import logic — shared by POST handler and cron GET trigger ──────────
+
 async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveContacts, batchSize, limit }) {
+  const importStartedAt = Date.now();
   console.log(`[bulk-import] 🚀 Starting — prefix="${prefix}", maxResults=${maxResults}, dryRun=${dryRun}, resolveContacts=${resolveContacts}, limit=${limit}`);
 
   // ── PHASE 1: Discover quotes from Flex ──────────────────────────────────
@@ -959,7 +1174,7 @@ async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveCon
             console.log(`[bulk-import] 🗃️  Auto-archived cancelled project: ${flexNum} (item ${itemId})`);
           }
 
-          console.log(`[bulk-import] 🔄 Re-synced: ${flexNum} — name="${quoteName || 'unchanged'}", budget=$${budget}, actual=$${actual}, status=${statusName || 'n/a'}`);
+          console.log(`[bulk-import] 🔄 Re-synced: ${flexNum} — name="${quoteName || 'unchanged'}", budget=${budget}, actual=${actual}, status=${statusName || 'n/a'}`);
           resyncResults.updated.push({ flexNum, itemId, name: quoteName, budget, actual, status: statusName, archived: statusName === 'Cancelled' });
         } catch (err) {
           console.error(`[bulk-import] ❌ Re-sync error for ${flexNum}:`, err.message);
@@ -974,6 +1189,18 @@ async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveCon
     }
 
     console.log(`[bulk-import] Phase 3.5 done — Re-synced: ${resyncResults.updated.length}, Skipped: ${resyncResults.skipped.length}, Errors: ${resyncResults.errors.length}`);
+  }
+
+  // ── PHASE 3.6: Sync Event Folder Registry with Flex ───────────────────────
+  // Names, Event Timeline, Client/Venue, and archive deleted/cancelled folders.
+  // Runs on cron AND on the Vibe app's import button (both call runImport).
+  // Honors dryRun. Non-fatal: a failure here never breaks the import.
+  let registrySync = null;
+  try {
+    registrySync = await syncEventFolderRegistry({ dryRun, deadlineAt: importStartedAt + 52000 });
+  } catch (err) {
+    console.error('[bulk-import] ❌ Registry sync failed:', err.message);
+    registrySync = { error: err.message };
   }
 
   // ── PHASE 4: Build summary ────────────────────────────────────────────────
@@ -1002,6 +1229,7 @@ async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveCon
     errorDetails:       results.errors,
     resyncDetails:      resyncResults.updated,
     resyncErrors:       resyncResults.errors,
+    registrySync,
   };
 
   console.log(`[bulk-import] ✅ Done — Created: ${results.created.length}, Skipped: ${results.skipped.length}, Re-synced: ${resyncResults.updated.length}, Errors: ${results.errors.length}`);
