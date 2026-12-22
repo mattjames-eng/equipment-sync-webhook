@@ -94,17 +94,24 @@ async function findRegistryEntry(flexEventFolderUUID) {
     `);
     const items = data?.items_page_by_column_values?.items || [];
     if (items.length === 0) return null;
-    const item     = items[0];
-    const driveCol = item.column_values?.find(c => c.id === REG_COL_DRIVE);
-    let driveUrl   = null;
-    if (driveCol?.value) {
-      try { driveUrl = JSON.parse(driveCol.value)?.url || driveCol.text || null; } catch { driveUrl = driveCol.text || null; }
-    }
-    console.log(`[registry] ✅ Found entry for ${flexEventFolderUUID}: "${item.name}" | drive: ${driveUrl || 'no link yet'}`);
-    return { itemId: item.id, driveUrl, driveFolderName: item.name };
+    const parsed = items.map(item => {
+      const driveCol = item.column_values?.find(c => c.id === REG_COL_DRIVE);
+      let driveUrl   = null;
+      if (driveCol?.value) {
+        try { driveUrl = JSON.parse(driveCol.value)?.url || driveCol.text || null; } catch { driveUrl = driveCol.text || null; }
+      }
+      return { itemId: item.id, name: item.name, driveUrl };
+    });
+    // If duplicates already exist, prefer the row that has a Drive link, then the oldest
+    parsed.sort((a, b) => (b.driveUrl ? 1 : 0) - (a.driveUrl ? 1 : 0) || Number(a.itemId) - Number(b.itemId));
+    const best = parsed[0];
+    if (parsed.length > 1) console.warn(`[registry] ⚠️ ${parsed.length} rows share folder UUID ${flexEventFolderUUID} — using ${best.itemId}`);
+    console.log(`[registry] ✅ Found entry for ${flexEventFolderUUID}: "${best.name}" | drive: ${best.driveUrl || 'no link yet'}`);
+    return { itemId: best.itemId, driveUrl: best.driveUrl, driveFolderName: best.name, matchCount: parsed.length };
   } catch (e) {
     console.warn(`[registry] ⚠️ Lookup failed for ${flexEventFolderUUID}: ${e.message}`);
-    return null;
+    // A failed lookup is NOT the same as "no row exists" — callers must never create a row on this.
+    return { lookupFailed: true };
   }
 }
 
@@ -145,6 +152,90 @@ async function writeRegistryEntry({ itemId, eventName, flexEventFolderUUID, driv
     }
   } catch (e) {
     console.warn(`[registry] ⚠️ Write failed for "${eventName}": ${e.message}`);
+    return null;
+  }
+}
+
+// ── Duplicate guards ──────────────────────────────────────────────────────────
+// Registry seeding is serialized per Flex Event Folder UUID inside a run (two quotes can share
+// one folder and are processed in parallel), and every create re-checks afterwards: if an older
+// row with the same key exists, the newer copy removes itself. Lowest item id always wins, so
+// two overlapping runs can never both delete (or both keep) their rows.
+const registrySeedChain = new Map(); // folder UUID → promise tail
+
+async function removeIfDuplicateRegistryRow(uuid, myId) {
+  await new Promise(r => setTimeout(r, 1000)); // let monday's column index catch up
+  try {
+    const data = await mondayRequest(`
+      query {
+        items_page_by_column_values(
+          limit: 10,
+          board_id: ${EVENT_FOLDER_REGISTRY_ID},
+          columns: [{ column_id: "${REG_COL_UUID}", column_values: [${JSON.stringify(uuid)}] }]
+        ) { items { id } }
+      }
+    `);
+    const ids   = (data?.items_page_by_column_values?.items || []).map(i => String(i.id));
+    const older = ids.filter(id => Number(id) < Number(myId)).sort((a, b) => Number(a) - Number(b));
+    if (older.length === 0) return null;
+    await mondayRequest(`mutation { delete_item(item_id: ${myId}) { id } }`);
+    console.log(`[registry] 🧹 Removed duplicate registry row ${myId} — keeping ${older[0]} for folder ${uuid}`);
+    return older[0];
+  } catch (e) {
+    console.warn(`[registry] ⚠️ Duplicate re-check failed for ${uuid}: ${e.message}`);
+    return null;
+  }
+}
+
+function seedRegistryEntry({ eventName, flexEventFolderUUID, eventDate }) {
+  const key  = flexEventFolderUUID;
+  const prev = registrySeedChain.get(key) || Promise.resolve();
+  const run  = prev.catch(() => {}).then(async () => {
+    const existing = await findRegistryEntry(key);
+    if (existing?.lookupFailed) {
+      console.warn(`[registry] ⏭️ Skipping seed for ${key} — lookup failed, not creating blind`);
+      return null;
+    }
+    const id = await writeRegistryEntry({
+      itemId:              existing?.itemId || null,
+      eventName,
+      flexEventFolderUUID: key,
+      driveUrl:            existing?.driveUrl || null,
+      eventDate:           eventDate || null,
+    });
+    if (id && !existing) {
+      const survivor = await removeIfDuplicateRegistryRow(key, id);
+      return survivor || id;
+    }
+    return id;
+  });
+  registrySeedChain.set(key, run);
+  const clear = () => { if (registrySeedChain.get(key) === run) registrySeedChain.delete(key); };
+  run.then(clear, clear);
+  return run;
+}
+
+async function removeIfDuplicateProject(flexNum, myId) {
+  if (!flexNum || !myId) return null;
+  await new Promise(r => setTimeout(r, 1000));
+  try {
+    const data = await mondayRequest(`
+      query {
+        items_page_by_column_values(
+          limit: 10,
+          board_id: ${PROJECTS_BOARD_ID},
+          columns: [{ column_id: "${COL.flexProjectNum}", column_values: [${JSON.stringify(flexNum)}] }]
+        ) { items { id } }
+      }
+    `);
+    const ids   = (data?.items_page_by_column_values?.items || []).map(i => String(i.id));
+    const older = ids.filter(id => Number(id) < Number(myId)).sort((a, b) => Number(a) - Number(b));
+    if (older.length === 0) return null;
+    await mondayRequest(`mutation { delete_item(item_id: ${myId}) { id } }`);
+    console.log(`[bulk-import] 🧹 Removed duplicate project ${myId} (${flexNum}) — keeping ${older[0]}`);
+    return older[0];
+  } catch (e) {
+    console.warn(`[bulk-import] ⚠️ Duplicate project re-check failed for ${flexNum}: ${e.message}`);
     return null;
   }
 }
@@ -556,15 +647,20 @@ async function processQuote(quoteResult, options) {
     const itemId = data?.create_item?.id;
     console.log(`[bulk-import] ✅ Created: "${projectName}" → item ${itemId}`);
 
-    // ── Seed Event Folder Registry (non-fatal, fire-and-forget) ───────────
+    // ── Duplicate guard: if an overlapping run created the same Flex # at the same moment,
+    //    the newer copy removes itself and this quote is reported as skipped.
+    const survivingProject = await removeIfDuplicateProject(flexNum, itemId);
+    if (survivingProject) {
+      return { status: 'skipped', name: projectName, flexNum, reason: `duplicate — project ${survivingProject} already existed; removed new copy ${itemId}` };
+    }
+
+    // ── Seed Event Folder Registry (awaited, one at a time per folder; non-fatal) ──
     if (eventFolderUUID) {
-      writeRegistryEntry({
-        itemId:              registryEntry?.itemId || null,
-        eventName:           projectName,
-        flexEventFolderUUID: eventFolderUUID,
-        driveUrl:            registryEntry?.driveUrl || null,
-        eventDate:           eventDate || null,
-      }).catch(e => console.warn(`[bulk-import] ⚠️ Registry seed failed: ${e.message}`));
+      try {
+        await seedRegistryEntry({ eventName: projectName, flexEventFolderUUID: eventFolderUUID, eventDate: eventDate || null });
+      } catch (e) {
+        console.warn(`[bulk-import] ⚠️ Registry seed failed: ${e.message}`);
+      }
     }
 
     return { status: 'created', name: projectName, flexNum, eventDate, budget, clientName, venueName, itemId };
@@ -949,12 +1045,17 @@ async function loadRegistryRows() {
 async function syncEventFolderRegistry({ dryRun, deadlineAt }) {
   const all    = await loadRegistryRows();
   const active = all.filter(r => r.group === REG_GROUP_ACTIVE && r.uuid);
+  const uuidRows = {};
+  for (const r of active) (uuidRows[r.uuid] ||= []).push(r.id);
+  const duplicateUuids = Object.entries(uuidRows).filter(([, ids]) => ids.length > 1).map(([uuid, itemIds]) => ({ uuid, itemIds }));
+  if (duplicateUuids.length) console.warn(`[registry-sync] ⚠️ ${duplicateUuids.length} folder UUIDs have more than one Active row`);
   const summary = {
     dryRun, totalRows: all.length, checked: 0,
     skippedArchivedGroup: all.filter(r => r.group !== REG_GROUP_ACTIVE).length,
     skippedNoUuid: all.filter(r => r.group === REG_GROUP_ACTIVE && !r.uuid).length,
     unchanged: 0, renamed: 0, timelineUpdated: 0, clientUpdated: 0, venueUpdated: 0,
     archived: 0, archiveHeldBack: false, errors: 0, ranOutOfTime: false,
+    duplicateUuids,
     flexStatusCounts: {}, details: [],
   };
   console.log(`[registry-sync] Phase 3.6: ${active.length} active rows to check (dryRun=${dryRun})`);
@@ -1074,10 +1175,14 @@ async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveCon
   const existingProjects = await fetchExistingProjects();
   console.log(`[bulk-import] ${existingProjects.size} existing projects in monday.com`);
 
+  const seenNums = new Set();
   const newQuotes = quotes.filter(q => {
     const num = q.barcode || (q.name || '').match(/^\d{2}-\d+/)?.[0];
     if (!num) return true;
-    return !existingProjects.has(num.toLowerCase());
+    const k = num.toLowerCase();
+    if (existingProjects.has(k) || seenNums.has(k)) return false;
+    seenNums.add(k);
+    return true;
   });
 
   const alreadyExists = quotes.length - newQuotes.length;
