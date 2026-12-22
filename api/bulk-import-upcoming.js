@@ -486,7 +486,6 @@ async function findEquipmentListUUID(quoteUUID) {
     return null;
   }
 }
-
 // ─────────────────────────────────────────────────────────────────────────────
 // CORE: Process a single quote result into a monday.com project
 // Returns: { status: 'created'|'skipped'|'error', name, flexNum, itemId?, reason? }
@@ -916,13 +915,14 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: 'Bulk import failed', details: err.message });
   }
 }
-
 // ══════════════════════════════════════════════════════════════════════════════
 // EVENT FOLDER REGISTRY SYNC — helpers (called from Phase 3.6 inside runImport)
 // Keeps every ACTIVE row on the Event Folder Registry in step with Flex:
 //   name · Event Timeline · Client · Venue
 // and moves rows to "Archived Events" when the Flex folder was deleted or cancelled.
-// Matches on Flex Event Folder UUID. Never touches the Projects board or Drive.
+// Matches on Flex Event Folder UUID. Never touches the Projects board.
+// Also renames the linked Google Drive folder to the Flex folder name (only folders inside the
+// projects Drive folder, never trashed ones, never when another folder already has that name).
 // ══════════════════════════════════════════════════════════════════════════════
 const REG_COL_TIMELINE       = process.env.EVENT_TIMELINE_COLUMN_ID || 'timerange_mm9qzdjh';
 const REG_COL_CLIENT         = 'board_relation_mm5g4wtd';
@@ -933,6 +933,88 @@ const FOLDER_CANCELLED_RE    = /cancel/i;          // Flex folder status names t
 const MAX_ARCHIVES_PER_RUN   = 10;                 // safety: if more than this would archive, hold ALL back
 
 const regNorm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+// ── Google Drive folder-name sync ─────────────────────────────────────────────
+const GOOGLE_SERVICE_ACCOUNT_KEY = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_2 || process.env.GOOGLE_SERVICE_ACCOUNT_KEY || null;
+const DRIVE_PROJECTS_PARENT_ID   = '0AAdFvqzEGrPzUk9PVA';
+const DRIVE_API_BASE             = 'https://www.googleapis.com/drive/v3';
+
+async function getGoogleAccessToken() {
+  if (!GOOGLE_SERVICE_ACCOUNT_KEY) throw new Error('GOOGLE_SERVICE_ACCOUNT_KEY env var not set');
+  const key    = JSON.parse(GOOGLE_SERVICE_ACCOUNT_KEY);
+  const now    = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const claim  = Buffer.from(JSON.stringify({
+    iss: key.client_email, scope: 'https://www.googleapis.com/auth/drive',
+    aud: 'https://oauth2.googleapis.com/token', exp: now + 3600, iat: now,
+  })).toString('base64url');
+  const { createSign } = await import('node:crypto');
+  const sign = createSign('RSA-SHA256');
+  sign.update(header + '.' + claim);
+  const sig = sign.sign(key.private_key, 'base64url');
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=' + header + '.' + claim + '.' + sig,
+  });
+  const tokenData = await tokenRes.json();
+  if (!tokenData.access_token) throw new Error('Token exchange failed: ' + JSON.stringify(tokenData));
+  return tokenData.access_token;
+}
+
+function driveFolderIdFromUrl(url) {
+  if (!url) return null;
+  const m = String(url).match(/\/folders\/([A-Za-z0-9_-]+)/) || String(url).match(/[?&]id=([A-Za-z0-9_-]+)/);
+  return m ? m[1] : null;
+}
+
+// One listing of every non-trashed folder inside the projects parent folder. Throws on any Drive error.
+async function listProjectsDriveFolders(headers) {
+  const byId = new Map();
+  const idsByName = new Map();
+  const q = encodeURIComponent("'" + DRIVE_PROJECTS_PARENT_ID + "' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false");
+  let pageToken = null;
+  do {
+    const url = DRIVE_API_BASE + '/files?q=' + q + '&fields=nextPageToken,files(id,name)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true' + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+    const res  = await fetch(url, { headers });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error('Drive list failed: ' + JSON.stringify(data.error || res.status));
+    for (const f of (data.files || [])) {
+      byId.set(f.id, f.name);
+      if (!idsByName.has(f.name)) idsByName.set(f.name, new Set());
+      idsByName.get(f.name).add(f.id);
+    }
+    pageToken = data.nextPageToken || null;
+  } while (pageToken);
+  return { byId, idsByName };
+}
+
+// Pure bookkeeping, no Drive writes. A planned rename is reserved in the index so that two rows
+// pointing at the same folder (or two folders wanting one name) cannot both go through.
+function planDriveRename(index, driveUrl, newName) {
+  const target   = regNorm(newName);
+  const folderId = driveFolderIdFromUrl(driveUrl);
+  if (!folderId || !target) return { action: 'none', reason: 'no drive link or no name' };
+  if (!index.byId.has(folderId)) return { action: 'skip', folderId, reason: 'folder is not inside the projects Drive folder (or is trashed)' };
+  const oldName = index.byId.get(folderId);
+  if (oldName === target) return { action: 'none', folderId, oldName };
+  const taken = [...(index.idsByName.get(target) || [])].filter(id => id !== folderId);
+  if (taken.length > 0) return { action: 'skip', folderId, oldName, newName: target, reason: 'another Drive folder already has that name' };
+  index.idsByName.get(oldName)?.delete(folderId);
+  if (!index.idsByName.has(target)) index.idsByName.set(target, new Set());
+  index.idsByName.get(target).add(folderId);
+  index.byId.set(folderId, target);
+  return { action: 'rename', folderId, oldName, newName: target };
+}
+
+async function applyDriveRename(headers, folderId, newName) {
+  const res  = await fetch(DRIVE_API_BASE + '/files/' + encodeURIComponent(folderId) + '?supportsAllDrives=true&fields=id,name', {
+    method: 'PATCH', headers, body: JSON.stringify({ name: newName }),
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error('Drive rename failed: ' + JSON.stringify(data.error || res.status));
+  return data;
+}
 
 function regIso(field) {
   const raw = deepExtractName(field) || (field && typeof field === 'object' ? (field.data || field.date || field.value || null) : null);
@@ -1018,7 +1100,7 @@ async function loadRegistryRows() {
             cursor
             items {
               id name group { id }
-              column_values(ids: ["${REG_COL_UUID}", "${REG_COL_TIMELINE}", "${REG_COL_CLIENT}", "${REG_COL_VENUE}"]) { id text value }
+              column_values(ids: ["${REG_COL_UUID}", "${REG_COL_TIMELINE}", "${REG_COL_CLIENT}", "${REG_COL_VENUE}", "${REG_COL_DRIVE}"]) { id text value }
             }
           }
         }
@@ -1029,8 +1111,12 @@ async function loadRegistryRows() {
       const col = id => item.column_values?.find(c => c.id === id);
       let tl = null;
       try { const v = col(REG_COL_TIMELINE)?.value ? JSON.parse(col(REG_COL_TIMELINE).value) : null; if (v?.from && v?.to) tl = { from: v.from, to: v.to }; } catch { /* ignore */ }
+      let driveUrl = null;
+      const driveCol = col(REG_COL_DRIVE);
+      if (driveCol?.value) { try { driveUrl = JSON.parse(driveCol.value)?.url || driveCol.text || null; } catch { driveUrl = driveCol.text || null; } }
+      else if (driveCol?.text) { driveUrl = driveCol.text; }
       rows.push({
-        id: item.id, name: item.name, group: item.group?.id || null,
+        id: item.id, name: item.name, group: item.group?.id || null, driveUrl,
         uuid: col(REG_COL_UUID)?.text?.trim() || null,
         timeline: tl,
         clientIds: regLinkedIds(col(REG_COL_CLIENT)),
@@ -1055,6 +1141,7 @@ async function syncEventFolderRegistry({ dryRun, deadlineAt }) {
     skippedNoUuid: all.filter(r => r.group === REG_GROUP_ACTIVE && !r.uuid).length,
     unchanged: 0, renamed: 0, timelineUpdated: 0, clientUpdated: 0, venueUpdated: 0,
     archived: 0, archiveHeldBack: false, errors: 0, ranOutOfTime: false,
+    driveRenamed: 0, driveSkipped: 0, driveError: null,
     duplicateUuids,
     flexStatusCounts: {}, details: [],
   };
@@ -1085,7 +1172,7 @@ async function syncEventFolderRegistry({ dryRun, deadlineAt }) {
         // Only relink when the contact resolved AND isn't already linked. An unresolved contact never clears a link.
         if (cid && !row.clientIds.includes(String(cid))) { updates[REG_COL_CLIENT] = { item_ids: [parseInt(cid, 10)] }; changes.push('client relinked'); }
         if (vid && !row.venueIds.includes(String(vid)))  { updates[REG_COL_VENUE]  = { item_ids: [parseInt(vid, 10)] }; changes.push('venue relinked'); }
-        return { row, updates, changes };
+        return { row, updates, changes, flexName: snap.name || null };
       } catch (e) { return { row, error: e.message }; }
     }));
     plans.push(...wave);
@@ -1131,7 +1218,46 @@ async function syncEventFolderRegistry({ dryRun, deadlineAt }) {
     } catch (e) { summary.errors++; summary.details.push({ itemId: row.id, name: row.name, status: 'error', error: e.message }); }
   }
 
-  console.log(`[registry-sync] Done — checked ${summary.checked}, renamed ${summary.renamed}, timelines ${summary.timelineUpdated}, archived ${summary.archived}, errors ${summary.errors}`);
+  // ── Drive folder names: make each linked Drive folder match its Flex folder name ──────────
+  // Only rows that are staying Active (not archived / held back / errored) are considered.
+  if (GOOGLE_SERVICE_ACCOUNT_KEY) {
+    const driveCandidates = plans.filter(p => !p.error && !p.archive && p.flexName && p.row.driveUrl);
+    if (driveCandidates.length > 0) {
+      try {
+        const token   = await getGoogleAccessToken();
+        const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+        const index   = await listProjectsDriveFolders(headers);
+        for (const p of driveCandidates) {
+          if (Date.now() > deadlineAt + 4000) { summary.ranOutOfTime = true; break; }
+          const plan = planDriveRename(index, p.row.driveUrl, p.flexName);
+          if (plan.action === 'skip') {
+            summary.driveSkipped++;
+            summary.details.push({ itemId: p.row.id, name: p.row.name, status: 'drive-skipped', driveFolderId: plan.folderId, reason: plan.reason });
+            continue;
+          }
+          if (plan.action !== 'rename') continue;
+          try {
+            if (!dryRun) {
+              await applyDriveRename(headers, plan.folderId, plan.newName);
+              console.log(`[registry-sync] 📁 Renamed Drive folder ${plan.folderId}: "${plan.oldName}" → "${plan.newName}"`);
+            }
+            summary.driveRenamed++;
+            summary.details.push({ itemId: p.row.id, name: p.row.name, status: dryRun ? 'would-rename-drive' : 'drive-renamed', driveFolderId: plan.folderId, oldDriveName: plan.oldName, newDriveName: plan.newName });
+          } catch (e) {
+            summary.errors++;
+            summary.details.push({ itemId: p.row.id, name: p.row.name, status: 'drive-error', driveFolderId: plan.folderId, error: e.message });
+          }
+        }
+      } catch (e) {
+        summary.driveError = e.message;
+        console.warn('[registry-sync] ⚠️ Drive folder sync skipped: ' + e.message);
+      }
+    }
+  } else {
+    summary.driveError = 'GOOGLE_SERVICE_ACCOUNT_KEY is not set on this deployment - Drive names were not synced';
+  }
+
+  console.log(`[registry-sync] Done — checked ${summary.checked}, renamed ${summary.renamed}, drive renamed ${summary.driveRenamed}, timelines ${summary.timelineUpdated}, archived ${summary.archived}, errors ${summary.errors}`);
   return summary;
 }
 
@@ -1297,7 +1423,7 @@ async function runImport({ prefix, maxResults, includeClosed, dryRun, resolveCon
   }
 
   // ── PHASE 3.6: Sync Event Folder Registry with Flex ───────────────────────
-  // Names, Event Timeline, Client/Venue, and archive deleted/cancelled folders.
+  // Names (registry + Google Drive folder), Event Timeline, Client/Venue, and archive deleted/cancelled folders.
   // Runs on cron AND on the Vibe app's import button (both call runImport).
   // Honors dryRun. Non-fatal: a failure here never breaks the import.
   let registrySync = null;
